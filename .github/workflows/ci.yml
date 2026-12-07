@@ -38,8 +38,9 @@ jobs:
           ruby-version: "2.7"
       - name: Run the drivers as an old project would
         run: |
-          gem install --no-document minitest -v '~> 5.0'
+          # Minitest is the one Ruby 2.7 bundles (5.13); RSpec 3 still supports 2.7.
           gem install --no-document rspec-core -v '~> 3.0'
+          ruby -rminitest -e 'puts "minitest #{Minitest::VERSION}"'
           FLAKEGATE_EVENTS=minitest.jsonl ruby lib/flakegate/driver/minitest.rb \
             '{"mode":"run","file":"test/fixtures/flaky/flaky_test.rb","tests":["test_stable","44"],"count":5,"scope":"file","seed":1}'
           test "$(grep -c '"event":"pass"' minitest.jsonl)" -eq 20
