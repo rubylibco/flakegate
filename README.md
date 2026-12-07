@@ -135,11 +135,23 @@ The comment looks like this:
 Ruby has no static types, so flakegate parses your code with
 [Prism](https://github.com/ruby/prism) and links a call to every method of
 that name, narrowed to the receiver's class when the receiver is a constant
-(`Order.build`). It errs toward picking more tests, never fewer, with one
-exception: code reached only by metaprogramming (`send` with a computed name,
-`define_method`, `method_missing`) is not followed. Files under `vendor`,
-`tmp`, `log`, `coverage`, `fixtures` and `testdata`, and files ignored by git,
-are skipped.
+(`Order.build`). Methods made by macros count as declarations too:
+`attr_*`, `alias_method`, `define_method`, `delegate`, Rails' `scope` and
+associations (`has_many :orders` defines `orders`, `order_ids` and so on).
+Top-level code runs before tests, so a change to it picks them: in
+`spec_helper.rb`, `rails_helper.rb`, `spec/support` or `RSpec.configure`,
+every RSpec test; in `test_helper.rb` or `test/support`, every Minitest test;
+in a test file, such as its requires, the tests in that file.
+
+It errs toward picking more tests, never fewer, with these exceptions: code
+reached only through computed names (`send(name)`, `define_method(name)` with
+a name built at run time, `method_missing`) is not followed, and changes to
+files that are not Ruby (views, YAML fixtures, factories' data) pick no tests.
+Files under `vendor`, `tmp`, `log`, `coverage`, `fixtures` and `testdata`,
+and files ignored by git, are skipped.
+
+Tests made in a loop (`it` or `define_method` inside `each`) are checked
+together, as the tests their line makes.
 
 ## Based on research
 

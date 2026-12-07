@@ -129,7 +129,9 @@ module Flakegate
       extend T::Sig
 
       sig { returns(Symbol) }
-      attr_reader :kind # :method, :class, :const, :let, :hook, :group, :shared, :part (an example in shared examples) or :test
+      # :method, :class, :const, :let, :hook, :group, :shared, :part (an example
+      # in shared examples), :global (top-level code tests run after) or :test
+      attr_reader :kind
 
       sig { returns(String) }
       attr_reader :name # display name, e.g. "Order#total"
@@ -205,6 +207,7 @@ module Flakegate
         @superclass = T.let({}, T::Hash[String, String]) # class -> superclass, by last segment
         @mt_hooks = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[Node]]) # class -> setup and teardown
         @mt_tests = T.let([], T::Array[[Node, String]]) # Minitest test and its class
+        @globals = T.let([], T::Array[[Node, Symbol]]) # top-level code, and whose tests it reaches: :file, :rspec or :minitest
       end
 
       sig { params(file: String).void }
@@ -237,6 +240,9 @@ module Flakegate
       sig { params(test: Node, klass: String).void }
       def minitest_test(test, klass) = @mt_tests << [test, klass]
 
+      sig { params(node: Node, reach: Symbol).void }
+      def global(node, reach) = @globals << [node, reach]
+
       # link turns every reference into edges to the declarations it may mean.
       sig { void }
       def link
@@ -252,6 +258,7 @@ module Flakegate
             k = @superclass[k]
           end
         end
+        link_globals
       end
 
       # affected_tests walks back from the changed declarations to every test
@@ -288,6 +295,25 @@ module Flakegate
       end
 
       private
+
+      # link_globals makes tests use the top-level code that runs before them:
+      # their own file's, and for every test of a framework, its helpers'.
+      sig { void }
+      def link_globals
+        return if @globals.empty?
+
+        tests = @by_file.values.flatten.select { |n| n.kind == :test }
+        @globals.each do |node, reach|
+          tests.each do |t|
+            hit = case reach
+                  when :file then t.file == node.file
+                  when :rspec then t.file.end_with?("_spec.rb")
+                  else !t.file.end_with?("_spec.rb")
+                  end
+            t.uses << node if hit
+          end
+        end
+      end
 
       # innermost returns, for each changed line in file, the smallest
       # declaration around it, so a change inside a method marks the method,
@@ -346,6 +372,28 @@ module Flakegate
       INCLUDE_SHARED = T.let(%i[it_behaves_like it_should_behave_like include_examples include_context].freeze, T::Array[Symbol])
       MINITEST_HOOKS = T.let(%w[setup teardown before_setup after_setup before_teardown after_teardown].freeze, T::Array[String])
 
+      # MACROS are class-body calls that define methods without a def, and the
+      # names each defines for an argument n (singular is n without a final s).
+      MACROS = T.let({
+        attr_reader: ->(n) { [n] }, attr: ->(n) { [n] },
+        attr_writer: ->(n) { ["#{n}="] },
+        attr_accessor: ->(n) { [n, "#{n}="] },
+        attribute: ->(n) { [n, "#{n}="] },
+        class_attribute: ->(n) { [n, "#{n}=", "#{n}?"] },
+        cattr_reader: ->(n) { [n] }, mattr_reader: ->(n) { [n] },
+        cattr_accessor: ->(n) { [n, "#{n}="] }, mattr_accessor: ->(n) { [n, "#{n}="] },
+        alias_method: ->(n) { [n] },
+        define_method: ->(n) { [n] }, define_singleton_method: ->(n) { [n] },
+        delegate: ->(n) { [n] },
+        scope: ->(n) { [n] },
+        has_many: ->(n) { [n, "#{n}=", "#{n.delete_suffix("s")}_ids", "#{n.delete_suffix("s")}_ids="] },
+        has_and_belongs_to_many: ->(n) { [n, "#{n}=", "#{n.delete_suffix("s")}_ids", "#{n.delete_suffix("s")}_ids="] },
+        has_one: ->(n) { [n, "#{n}=", "build_#{n}", "create_#{n}", "create_#{n}!"] },
+        belongs_to: ->(n) { [n, "#{n}=", "build_#{n}", "create_#{n}", "create_#{n}!"] },
+      }.freeze, T::Hash[Symbol, T.proc.params(n: String).returns(T::Array[String])])
+      # Macros that name one method; the others name one per argument.
+      ONE_NAME = T.let(%i[alias_method define_method define_singleton_method scope].freeze, T::Array[Symbol])
+
       # Context is where the walk is: the enclosing namespace, RSpec groups and class.
       class Context < T::Struct
         const :ns, T::Array[String], default: []
@@ -368,11 +416,47 @@ module Flakegate
 
       sig { params(program: Prism::Node).void }
       def walk(program)
-        visit(program, Context.new)
+        if program.is_a?(Prism::ProgramNode)
+          program.statements.body.each do |stmt|
+            reach = global_reach(stmt)
+            if reach
+              g = declare(:global, stmt, name: "top-level code at #{File.basename(@file)}:#{stmt.location.start_line}", ident: "", ctx: Context.new)
+              @graph.global(g, reach)
+            end
+            visit(stmt, Context.new)
+          end
+        else
+          visit(program, Context.new)
+        end
         @scans.each { |node, root| @graph.add_refs(node, scan(root)) }
       end
 
       private
+
+      # global_reach says whose tests a top-level statement runs before, or nil
+      # if none: RSpec.configure and helper files (spec_helper.rb,
+      # rails_helper.rb, test_helper.rb, spec/support, test/support) reach every
+      # test of their framework, and a test file's own top-level code, such as
+      # its requires, reaches the tests in it. Declarations are not top-level code.
+      sig { params(stmt: Prism::Node).returns(T.nilable(Symbol)) }
+      def global_reach(stmt)
+        case stmt
+        when Prism::ClassNode, Prism::ModuleNode, Prism::DefNode, Prism::ConstantWriteNode,
+             Prism::ConstantOrWriteNode, Prism::ConstantPathWriteNode
+          return nil
+        when Prism::CallNode
+          recv = stmt.receiver
+          rspec = recv.nil? || (recv.is_a?(Prism::ConstantReadNode) && recv.name == :RSpec)
+          return :rspec if recv.is_a?(Prism::ConstantReadNode) && recv.name == :RSpec && stmt.name == :configure
+          return nil if rspec && stmt.block && (GROUPS + SHARED).include?(stmt.name) # a group: a declaration
+        end
+
+        base = File.basename(@file)
+        if %w[spec_helper.rb rails_helper.rb].include?(base) || @file.include?("/spec/support/") then :rspec
+        elsif base == "test_helper.rb" || @file.include?("/test/support/") then :minitest
+        elsif @file.end_with?("_spec.rb") || @minitest then :file
+        end
+      end
 
       sig { params(node: T.nilable(Prism::Node), ctx: Context).void }
       def visit(node, ctx)
@@ -390,6 +474,12 @@ module Flakegate
         when Prism::ConstantPathWriteNode
           name = node.target.name.to_s
           declare(:const, node, name: qualify(ctx, node.target.slice), ident: name, ctx: ctx)
+        when Prism::AliasMethodNode
+          new_name = node.new_name
+          if new_name.is_a?(Prism::SymbolNode) && !ctx.ns.empty?
+            name = new_name.unescaped.to_s
+            declare(:method, node, name: "#{ctx.ns.join("::")}##{name} (alias)", ident: name, ctx: ctx)
+          end
         when Prism::CallNode
           visit_call(node, ctx)
         else
@@ -431,6 +521,8 @@ module Flakegate
         block = node.block
         rspec_receiver = node.receiver.nil? || (node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver&.slice == "RSpec")
         rspec = rspec_receiver && (@spec || !ctx.groups.empty? || !node.receiver.nil?)
+        return if visit_macro(node, ctx)
+
         unless block.is_a?(Prism::BlockNode)
           node.compact_child_nodes.each { |c| visit(c, ctx) }
           return
@@ -471,13 +563,79 @@ module Flakegate
           test = declare(:test, node, name: "#{klass}#test_#{string_arg(node).gsub(/\s+/, "_")}", ident: "", ctx: ctx)
           @graph.minitest_test(test, ctx.ns.last.to_s)
           visit(block.body, ctx)
-        elsif @minitest && node.receiver.nil? && %i[setup teardown].include?(name) && !ctx.ns.empty?
+        elsif node.receiver.nil? && %i[setup teardown].include?(name) && !ctx.ns.empty? && ctx.groups.empty?
           hook = declare(:hook, node, name: "#{name} in #{ctx.ns.join("::")}", ident: "", ctx: ctx)
           @graph.minitest_hook(ctx.ns.last.to_s, hook)
           visit(block.body, ctx)
         else
           node.compact_child_nodes.each { |c| visit(c, ctx) }
         end
+      end
+
+      # visit_macro declares the methods a macro such as attr_reader, scope or
+      # has_many defines, and reports whether node was one. In a Minitest file a
+      # define_method whose name starts with test_ defines a test, perhaps one of
+      # several made in a loop; the runner takes them all by its line.
+      sig { params(node: Prism::CallNode, ctx: Context).returns(T::Boolean) }
+      def visit_macro(node, ctx)
+        make = MACROS[node.name]
+        return false if make.nil? || !(node.receiver.nil? || node.receiver.is_a?(Prism::SelfNode)) || ctx.ns.empty?
+
+        klass = ctx.ns.join("::")
+        args = node.arguments&.arguments || []
+        first = args.first
+        if @minitest && node.name == :define_method && ctx.groups.empty? && first &&
+           first.slice.delete_prefix(":").delete_prefix('"').start_with?("test_")
+          label = case first
+                  when Prism::SymbolNode, Prism::StringNode then first.unescaped.to_s
+                  else first.slice.delete_prefix(":").delete_prefix('"').delete_suffix('"')
+                  end
+          test = declare(:test, node, name: "#{klass}##{label}", ident: "", ctx: ctx)
+          @graph.minitest_test(test, ctx.ns.last.to_s)
+        else
+          literals = args.filter_map do |a|
+            case a
+            when Prism::SymbolNode, Prism::StringNode then a.unescaped.to_s
+            end
+          end
+          literals = literals.first(1) if ONE_NAME.include?(node.name)
+          literals = literals.map { |n| delegate_name(node, n) } if node.name == :delegate
+          return false if literals.empty?
+
+          sep = node.name == :scope || node.name == :define_singleton_method || ctx.singleton ? "." : "#"
+          declare(:method, node, name: "#{klass}#{sep}#{literals.join(", ")} (#{node.name})", ident: T.must(literals.first),
+                                 ctx: ctx, idents: literals.flat_map { |n| make.call(n) })
+        end
+        node.compact_child_nodes.each { |c| visit(c, ctx) }
+        true
+      end
+
+      # delegate_name is the method `delegate name, to: x, prefix: p` defines.
+      sig { params(node: Prism::CallNode, name: String).returns(String) }
+      def delegate_name(node, name)
+        opts = node.arguments&.arguments&.find { |a| a.is_a?(Prism::KeywordHashNode) }
+        return name unless opts.is_a?(Prism::KeywordHashNode)
+
+        prefix = option(opts, "prefix")
+        case prefix
+        when Prism::TrueNode
+          to = option(opts, "to")
+          to.is_a?(Prism::SymbolNode) ? "#{to.unescaped}_#{name}" : name
+        when Prism::SymbolNode, Prism::StringNode then "#{prefix.unescaped}_#{name}"
+        else name
+        end
+      end
+
+      # option is the value of key: in a call's keyword arguments, or nil.
+      sig { params(opts: Prism::KeywordHashNode, key: String).returns(T.nilable(Prism::Node)) }
+      def option(opts, key)
+        opts.elements.each do |e|
+          next unless e.is_a?(Prism::AssocNode)
+
+          k = e.key
+          return e.value if k.is_a?(Prism::SymbolNode) && k.unescaped == key
+        end
+        nil
       end
 
       sig do
@@ -532,6 +690,7 @@ module Flakegate
         case arg
         when Prism::StringNode then arg.unescaped
         when Prism::SymbolNode then ":#{arg.unescaped}"
+        when Prism::InterpolatedStringNode then arg.slice.delete_prefix('"').delete_suffix('"')
         when nil then ""
         else arg.slice
         end

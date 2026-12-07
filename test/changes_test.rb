@@ -178,6 +178,133 @@ class ChangesTest < Minitest::Test
   }.freeze, T::Hash[String, String])
 
   def test_find_in_repo
+    got = find_changes(FILES, untracked: {
+                         "other/new_test.rb" => "class NewTest < Minitest::Test\n  def test_new; end\nend\n",
+                       })
+    want = [
+      ["other/new_test.rb", "NewTest#test_new", "changed"],
+      ["spec/shop_spec.rb", "Shop checks out", "uses changed Order#total"],
+      ["spec/shop_spec.rb", "Shop totals", "uses changed Order#total"],
+      ["spec/shop_spec.rb", "Shop charges", "uses changed Fixed#price"],
+      ["spec/shop_spec.rb", "Shop persists", "uses changed Store.save"],
+      ["spec/shop_spec.rb", "Shop with helpers uses a let", "uses changed let(:cases) in Shop with helpers"],
+      ["spec/shop_spec.rb", "Shop with helpers is edited", "changed"],
+      ["spec/shop_spec.rb", "Shop with a hook sees the hook", "uses changed before hook in Shop with a hook"],
+      ["test/setup_test.rb", "SetupTest#test_uses_base_setup", "uses changed BaseTest#setup"],
+      ["test/shop_test.rb", "HelpersTest#test_helper_chain", "uses changed HelpersTest#new_order"],
+      ["test/shop_test.rb", "HelpersTest#test_table", "uses changed HelpersTest::CASES"],
+      ["test/shop_test.rb", "HelpersTest#test_edited", "changed"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+  end
+
+  # Methods made by macros are declarations too, as are tests made in loops.
+  def test_find_macros
+    got = find_changes({
+      "app/user.rb" => <<~RUBY,
+        class User
+          scope :active, -> { where(active: true) } # CHANGE
+          has_many :orders # CHANGE
+          delegate :total, to: :cart, prefix: true # CHANGE
+          attr_accessor :nickname # CHANGE
+          attr_reader :email
+        end
+      RUBY
+      "spec/user_spec.rb" => <<~'RUBY',
+        RSpec.describe User do
+          it "finds active users" do
+            User.active
+          end
+
+          it "lists orders" do
+            User.new.orders
+          end
+
+          it "sums the cart" do
+            User.new.cart_total
+          end
+
+          it "reads the email" do
+            User.new.email
+          end
+
+          [1, 2].each do |n|
+            it "loops #{n}" do
+              User.new.order_ids
+            end
+          end
+        end
+      RUBY
+      "test/user_test.rb" => <<~'RUBY',
+        class UserTest < Minitest::Test
+          %i[a b].each do |k|
+            define_method("test_kind_#{k}") do
+              User.new.nickname
+            end
+          end
+
+          def test_plain; end
+        end
+      RUBY
+    })
+    want = [
+      ["spec/user_spec.rb", "User finds active users", "uses changed User.active (scope)"],
+      ["spec/user_spec.rb", "User lists orders", "uses changed User#orders (has_many)"],
+      ["spec/user_spec.rb", "User sums the cart", "uses changed User#cart_total (delegate)"],
+      ["spec/user_spec.rb", 'User loops #{n}', "uses changed User#orders (has_many)"],
+      ["test/user_test.rb", 'UserTest#test_kind_#{k}', "uses changed User#nickname (attr_accessor)"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+  end
+
+  # Top-level code runs before tests: a helper's before every test of its
+  # framework, a test file's before the tests in it.
+  def test_find_globals
+    got = find_changes({
+      "spec/spec_helper.rb" => <<~RUBY,
+        require "rspec"
+        RSpec.configure do |c|
+          c.order = :random # CHANGE
+        end
+      RUBY
+      "spec/a_spec.rb" => <<~RUBY,
+        require "spec_helper"
+        RSpec.describe "A" do
+          it("works") {}
+        end
+      RUBY
+      "test/test_helper.rb" => <<~RUBY,
+        require "minitest/autorun"
+
+        class BaseCase < Minitest::Test
+          setup do
+            @db = :clean # CHANGE
+          end
+        end
+      RUBY
+      "test/b_test.rb" => "require \"test_helper\"\n\nclass BTest < Minitest::Test\n  def test_b; end\nend\n",
+      "test/c_test.rb" => "require \"other\" # CHANGE\n\nclass CTest < Minitest::Test\n  def test_c; end\nend\n",
+      "test/d_test.rb" => "class DTest < BaseCase\n  def test_d; end\nend\n",
+    })
+    want = [
+      ["spec/a_spec.rb", "A works", "uses changed top-level code at spec_helper.rb:2"],
+      ["test/c_test.rb", "CTest#test_c", "uses changed top-level code at c_test.rb:1"],
+      ["test/d_test.rb", "DTest#test_d", "uses changed setup in BaseCase"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+  end
+
+  def test_find_unknown_base
+    err = assert_raises(Changes::Error) { Changes.find(ROOT, "no-such-ref-#{rand(1 << 30)}") }
+    assert_match "merge-base", err.message
+  end
+
+  private
+
+  # find_changes commits files on main, then on a branch edits every line
+  # marked CHANGE (half committed, half not) and adds the untracked files,
+  # and returns what Changes.find picks as [file, name, reason].
+  def find_changes(files, untracked: {})
     Dir.mktmpdir do |repo|
       env = {
         "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_SYSTEM" => File::NULL,
@@ -195,43 +322,19 @@ class ChangesTest < Minitest::Test
       end
 
       git.call("init", "-q", "-b", "main")
-      FILES.each { |path, content| write.call(path, content) }
+      files.each { |path, content| write.call(path, content) }
       git.call("add", ".")
       git.call("commit", "-q", "-m", "base")
       git.call("switch", "-q", "-c", "feature")
-
-      # Edit every CHANGE line: half committed, half left uncommitted.
-      FILES.select { |_, c| c.include?("# CHANGE") }.each_with_index do |(path, content), i|
+      files.select { |_, c| c.include?("# CHANGE") }.each_with_index do |(path, content), i|
         write.call(path, content.gsub("# CHANGE", "# CHANGED"))
         git.call("commit", "-q", "-am", "edit #{path}") if i.even?
       end
-      write.call("other/new_test.rb", "class NewTest < Minitest::Test\n  def test_new; end\nend\n") # untracked
+      untracked.each { |path, content| write.call(path, content) }
 
-      got = with_env(env) { Changes.find(repo, "main") }.map { |t| [t.file, t.name, t.reason] }
-      want = [
-        ["other/new_test.rb", "NewTest#test_new", "changed"],
-        ["spec/shop_spec.rb", "Shop checks out", "uses changed Order#total"],
-        ["spec/shop_spec.rb", "Shop totals", "uses changed Order#total"],
-        ["spec/shop_spec.rb", "Shop charges", "uses changed Fixed#price"],
-        ["spec/shop_spec.rb", "Shop persists", "uses changed Store.save"],
-        ["spec/shop_spec.rb", "Shop with helpers uses a let", "uses changed let(:cases) in Shop with helpers"],
-        ["spec/shop_spec.rb", "Shop with helpers is edited", "changed"],
-        ["spec/shop_spec.rb", "Shop with a hook sees the hook", "uses changed before hook in Shop with a hook"],
-        ["test/setup_test.rb", "SetupTest#test_uses_base_setup", "uses changed BaseTest#setup"],
-        ["test/shop_test.rb", "HelpersTest#test_helper_chain", "uses changed HelpersTest#new_order"],
-        ["test/shop_test.rb", "HelpersTest#test_table", "uses changed HelpersTest::CASES"],
-        ["test/shop_test.rb", "HelpersTest#test_edited", "changed"],
-      ]
-      assert_equal want, got, got.map(&:inspect).join("\n")
+      with_env(env) { Changes.find(repo, "main") }.map { |t| [t.file, t.name, t.reason] }
     end
   end
-
-  def test_find_unknown_base
-    err = assert_raises(Changes::Error) { Changes.find(ROOT, "no-such-ref-#{rand(1 << 30)}") }
-    assert_match "merge-base", err.message
-  end
-
-  private
 
   def with_env(env)
     saved = env.keys.to_h { |k| [k, ENV.fetch(k, nil)] }

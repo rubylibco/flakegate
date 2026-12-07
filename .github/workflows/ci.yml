@@ -26,6 +26,27 @@ jobs:
         run: bundle exec srb tc
       - run: bundle exec rake test
 
+  # The drivers run on the project's own Ruby, which can be older than
+  # flakegate's: check they still run there.
+  drivers-on-old-ruby:
+    name: drivers on Ruby 2.7
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "2.7"
+      - name: Run the drivers as an old project would
+        run: |
+          gem install --no-document minitest -v '~> 5.0'
+          gem install --no-document rspec-core -v '~> 3.0'
+          FLAKEGATE_EVENTS=minitest.jsonl ruby lib/flakegate/driver/minitest.rb \
+            '{"mode":"run","file":"test/fixtures/flaky/flaky_test.rb","tests":["test_stable","44"],"count":5,"scope":"file","seed":1}'
+          test "$(grep -c '"event":"pass"' minitest.jsonl)" -eq 20
+          FLAKEGATE_EVENTS=rspec.jsonl ruby lib/flakegate/driver/rspec.rb \
+            '{"mode":"run","file":"test/fixtures/flaky/flaky_spec.rb","tests":["12","36"],"count":5,"scope":"alone","seed":1}'
+          test "$(grep -c '"event":"pass"' rspec.jsonl)" -eq 20
+
   # The action must install for callers on the oldest Ruby it supports.
   install-as-action:
     name: install as the action does
