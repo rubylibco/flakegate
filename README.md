@@ -111,7 +111,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           bundler-cache: true
-      - uses: rubylibco/flakegate@v0.1.0
+      - uses: rubylibco/flakegate@v0.2.0
 ```
 
 flakegate then comments on each pull request with the results and fails the
@@ -170,6 +170,8 @@ flakegate puts ideas from studies of flaky tests into one Ruby tool:
   (Gruber et al., ICST 2021).
 
 ## Development
+
+Development uses Ruby 3.4 (see `.ruby-version`); CI also tests 3.3 and 4.0.
 
 ```sh
 bundle install
