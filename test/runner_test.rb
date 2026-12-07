@@ -1,0 +1,179 @@
+# typed: true
+# frozen_string_literal: true
+
+require "test_helper"
+
+class RunnerTest < Minitest::Test
+  include Flakegate
+
+  FLAKY = "#{FIXTURES}/flaky/flaky_test.rb".freeze
+  FLAKY_SPEC = "#{FIXTURES}/flaky/flaky_spec.rb".freeze
+  CRASH = "#{FIXTURES}/crash/crash_test.rb".freeze
+
+  def run_opts(file:, tests:, count:, condition: Runner::Condition.new)
+    Runner::Options.new(dir: ROOT, file: file, tests: tests, count: count, condition: condition)
+  end
+
+  def test_run_finds_flaky_test
+    # test_foo fails ~1 in 6, so 100 clean runs is about 1 in 80 million.
+    foo, stable = Runner.run(run_opts(file: FLAKY, tests: %w[test_foo test_stable], count: 100))
+    foo = T.must(foo)
+    stable = T.must(stable)
+    assert_equal [100, 100], [foo.runs, stable.runs]
+    assert_equal "flaky", foo.status, "test_foo: #{foo.fails}/#{foo.runs} failed"
+    assert_equal "stable", stable.status
+    assert_equal "FlakyTest#test_foo", foo.name
+  end
+
+  def test_run_finds_flaky_rspec_example
+    # "waits for a worker" (line 7) fails ~1 in 6, like test_foo.
+    ex, = Runner.run(run_opts(file: FLAKY_SPEC, tests: ["7"], count: 100))
+    ex = T.must(ex)
+    assert_equal "flaky", ex.status, "#{ex.fails}/#{ex.runs} failed"
+    assert_equal "Flaky waits for a worker", ex.name
+    assert_match "worker did not finish within 10ms", Array(ex.first_failure).join("\n")
+  end
+
+  def test_run_unknown_test
+    err = assert_raises(Runner::Error) { Runner.run(run_opts(file: FLAKY, tests: ["test_does_not_exist"], count: 1)) }
+    assert_match "test_does_not_exist", err.message
+  end
+
+  # A test that skips itself was found, so it is reported as skipped, not as missing.
+  def test_run_skipped_test
+    skip_r, stable = Runner.run(run_opts(file: FLAKY, tests: %w[test_skip test_stable], count: 3))
+    skip_r = T.must(skip_r)
+    stable = T.must(stable)
+    assert_equal ["skipped", 3, 0], [skip_r.status, skip_r.skips, skip_r.runs]
+    assert_equal ["stable", 3], [stable.status, stable.runs]
+  end
+
+  # Run with the rest of its file, an order-dependent test fails; alone, it never does.
+  def test_run_scopes_expose_test_order
+    [FLAKY, FLAKY_SPEC].zip(["OrderTest#test_reads_empty", "27"]).each do |file, test|
+      alone, = Runner.run(run_opts(file: file, tests: [test], count: 30))
+      with_file, = Runner.run(run_opts(file: file, tests: [test], count: 30,
+                                       condition: Runner::Condition.new(scope: Runner::Scope::WithFile)))
+      assert_equal "stable", T.must(alone).status, "#{file} #{test} alone"
+      assert_operator T.must(with_file).fails, :>, 0, "#{file} #{test} with its file"
+      assert_match(/--seed \d+/, T.must(with_file).repro)
+    end
+  end
+
+  def test_split_location
+    assert_equal ["spec/a_spec.rb", "12"], Runner.split_location("spec/a_spec.rb:12")
+    assert_equal ["test/a_test.rb", "A::BTest#test_x"], Runner.split_location("test/a_test.rb:A::BTest#test_x")
+    assert_equal ["spec/a_spec.rb", "[1:2]"], Runner.split_location("spec/a_spec.rb[1:2]")
+    assert_nil Runner.split_location("test_x")
+    assert_equal "spec/a_spec.rb[1:2]", Runner.location("spec/a_spec.rb", "[1:2]")
+  end
+
+  def test_condition_parse
+    assert_equal Runner::Condition.new(scope: Runner::Scope::WithFile, stress: true), Runner::Condition.parse("file,stress")
+    assert_equal "alone", Runner::Condition.parse("alone").to_s
+    assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }
+  end
+
+  def test_status
+    {
+      { passes: 5 } => "stable",
+      { passes: 4, fails: 1 } => "flaky",
+      { fails: 5 } => "failing",
+      { skips: 5 } => "skipped",
+      { passes: 3, skips: 2 } => "stable",
+      { passes: 3, err: "boom" } => "error",
+    }.each do |fields, want|
+      assert_equal want, T.unsafe(Runner::Result).new(file: "a_test.rb", test: "test_a", **fields).status, fields.inspect
+    end
+  end
+
+  def test_max_fail_rate
+    got = Runner::Result.new(file: "a_test.rb", test: "test_a", passes: 200).max_fail_rate
+    assert_in_delta 0.0149, got, 0.0001
+  end
+
+  def test_run_budget
+    budget = 6.0
+    conds = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
+    start = Runner.now
+    results, stopped = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_foo"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable")],
+      Runner::Budget.new(total: budget, max_runs: 500, conditions: conds)
+    )
+    assert_nil stopped
+    assert_operator Runner.now - start, :<, 2 * budget
+    foo = T.must(results[0])
+    stable = T.must(results[1])
+    assert_equal "flaky", foo.status, "test_foo: #{foo.fails}/#{foo.runs} failed"
+    assert_equal conds, foo.tallies.map(&:condition)
+    assert_match "worker did not finish within 10ms", Array(foo.first_failure).join("\n")
+    refute_empty foo.repro
+    # How many runs fit in the budget depends on the machine, so check only
+    # that it ran, stayed stable and kept within the cap.
+    assert_equal "stable", stable.status
+    assert_includes 1..500, stable.runs
+    assert_empty stable.repro
+    assert_nil stable.first_failure
+  end
+
+  # A skipping test gets one run, not its share of the budget, and does not
+  # stop the tests after it.
+  def test_run_budget_skipped_test
+    results, = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_skip"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable")],
+      Runner::Budget.new(total: 4.0, max_runs: 100, conditions: [Runner::Condition.new, Runner::Condition.new(scope: Runner::Scope::WithFile)])
+    )
+    skip_r = T.must(results[0])
+    stable = T.must(results[1])
+    assert_equal ["skipped", 1], [skip_r.status, skip_r.skips]
+    assert_equal "stable", stable.status
+    assert_operator stable.runs, :>=, 1
+  end
+
+  # Unknown names fail before any of the budget is spent, not when their turn comes.
+  def test_run_budget_unknown_test_fails_fast
+    start = Runner.now
+    err = assert_raises(Runner::Error) do
+      Runner.run_budget(
+        [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable"),
+         Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_does_not_exist")],
+        Runner::Budget.new(total: 60.0, max_runs: 1000)
+      )
+    end
+    assert_match "test_does_not_exist", err.message
+    assert_operator Runner.now - start, :<, 30
+  end
+
+  # A test that cannot be run is reported as an error, and the tests after it still run.
+  def test_run_budget_keeps_going_after_error
+    results, stopped = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: CRASH, test: "test_crash"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable")],
+      Runner::Budget.new(total: 4.0, max_runs: 100)
+    )
+    assert_nil stopped
+    assert_equal 2, results.size
+    crash = T.must(results[0])
+    stable = T.must(results[1])
+    assert_equal "error", crash.status
+    refute_empty crash.err
+    assert_equal "stable", stable.status
+    assert_operator stable.runs, :>=, 1
+  end
+
+  # Cancelling a run returns what finished before it, not nothing.
+  def test_run_budget_cancelled_keeps_results
+    results, stopped = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_foo")],
+      Runner::Budget.new(total: 120.0, max_runs: 100_000),
+      cancel: Cancel.new(timeout: 5.0)
+    )
+    assert_equal "deadline exceeded", stopped
+    first = T.must(results.first)
+    assert_equal ["test_stable", "stable"], [first.test, first.status]
+    assert_operator first.runs, :>=, 1
+  end
+end
