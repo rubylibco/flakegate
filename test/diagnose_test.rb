@@ -1,0 +1,55 @@
+# typed: true
+# frozen_string_literal: true
+
+require "test_helper"
+
+class DiagnoseTest < Minitest::Test
+  include Flakegate
+
+  ALONE = Runner::Scope::Alone
+  FILE = Runner::Scope::WithFile
+
+  def tally(scope, stress, passes, fails)
+    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress), passes: passes, fails: fails)
+  end
+
+  def result(passes:, fails:, failure:, tallies: [])
+    Runner::Result.new(file: "a_test.rb", test: "test_a", passes: passes, fails: fails, first_failure: [failure], tallies: tallies)
+  end
+
+  CASES = T.let([
+    ["timeout message", { passes: 9, fails: 1, failure: "a_test.rb:22: worker did not finish within 10ms" }, "async wait", '"did not finish"'],
+    ["Timeout::Error", { passes: 9, fails: 1, failure: "Timeout::Error: execution expired" }, "async wait", "\"Timeout\""],
+    ["Capybara wait", { passes: 9, fails: 1, failure: "Capybara::ElementNotFound: Unable to find css \".done\"" }, "async wait", "Unable to find css"],
+    ["port in use", { passes: 9, fails: 1, failure: "Errno::EADDRINUSE: Address already in use - bind(2) for 0.0.0.0:8080" }, "network or port", "EADDRINUSE"],
+    ["only with its file", { passes: 46, fails: 4, failure: "expected 1, got 2", tallies: [[ALONE, false, 25, 0], [FILE, false, 21, 4]] },
+     "test order", "fails only with the rest of its file (4/25) and never alone (0/25)"],
+    ["only alone", { passes: 46, fails: 4, failure: "expected 1, got 2", tallies: [[FILE, false, 25, 0], [ALONE, false, 21, 4]] },
+     "test order", "fails only alone (4/25) and never with the rest of its file (0/25)"],
+    ["more under stress", { passes: 53, fails: 7, failure: "expected 1, got 2", tallies: [[FILE, false, 20, 1], [ALONE, true, 13, 7], [ALONE, false, 20, 1]] },
+     "timing", "fails more while the CPUs are busy (7/20 vs 2/42)"],
+    # Stress runs alone, so a failure only under stress must not read as test order.
+    ["only under stress", { passes: 14, fails: 3, failure: "expected 1, got 2", tallies: [[ALONE, false, 7, 0], [FILE, false, 7, 0], [ALONE, true, 0, 3]] },
+     "timing", "fails more while the CPUs are busy (3/3 vs 0/14)"],
+    ["too few runs to tell", { passes: 3, fails: 2, failure: "expected 1, got 2", tallies: [[ALONE, false, 1, 0], [FILE, false, 2, 2]] }, "unknown", ""],
+    ["duplicate row", { passes: 9, fails: 1, failure: "ActiveRecord::RecordInvalid: Validation failed: Email has already been taken" },
+     "shared state or test order", "has already been taken"],
+    ["no pattern", { passes: 18, fails: 2, failure: "expected 3, got 4", tallies: [[ALONE, false, 9, 1], [FILE, false, 9, 1]] }, "unknown", ""],
+  ].freeze, T::Array[T.untyped])
+
+  def test_explain
+    CASES.each do |name, fields, cause, evidence|
+      tallies = fields.fetch(:tallies, []).map { |t| T.unsafe(self).tally(*t) }
+      d = Diagnose.explain(T.unsafe(self).result(**fields, tallies: tallies))
+      refute_nil d, "#{name}: explain returned nil for a failing test"
+      d = T.must(d)
+      assert_equal cause, d.cause, "#{name}: #{d}"
+      assert_includes d.evidence.join("; "), evidence, name
+      refute_empty d.advice, name
+    end
+  end
+
+  def test_explain_stable
+    assert_nil Diagnose.explain(Runner::Result.new(file: "a_test.rb", test: "test_a", passes: 100))
+  end
+end

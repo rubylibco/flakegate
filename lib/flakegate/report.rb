@@ -1,0 +1,182 @@
+# typed: strict
+# frozen_string_literal: true
+
+module Flakegate
+  # MD_MARKER starts every Markdown report, so the GitHub Action can find and
+  # update its own PR comment instead of adding a new one each push.
+  MD_MARKER = "<!-- flakegate -->"
+
+  # MdReport is the Markdown version of a run, for a PR comment or job summary.
+  class MdReport < T::Struct
+    extend T::Sig
+
+    prop :base, String, default: "" # git ref the tests were found against; empty when named by hand
+    prop :budget, Float, default: 60.0 # seconds
+    prop :count, Integer, default: 0 # fixed runs per test; 0 when the budget was used
+    prop :reasons, T::Hash[String, String], default: {} # location -> why the test was picked
+    prop :results, T::Array[Runner::Result], default: []
+    prop :elapsed, Float, default: 0.0 # seconds
+    prop :stopped, String, default: "" # why the run ended before every test was checked; empty if it did not
+
+    sig { returns(String) }
+    def to_s
+      b = +"#{MD_MARKER}\n"
+
+      if results.empty?
+        b << "### Flake check: no affected tests\n\nNo test reaches code changed since `#{base}`.\n"
+        return b
+      end
+
+      bad = results.count { |r| r.fails.positive? }
+      skipped = results.count { |r| r.status == "skipped" }
+      errored = results.count { |r| r.status == "error" }
+      notes = []
+      notes << "#{errored} could not be run" if errored.positive?
+      notes << "#{skipped} skipped" if skipped.positive?
+      note = notes.empty? ? "" : " (#{notes.join(", ")})"
+      b << if bad.positive?
+             "### Flake check: #{bad} of #{Format.plural(results.size, "test")} failed at least once#{note}\n\n"
+           elsif !note.empty?
+             "### Flake check: #{Format.plural(results.size, "test")}, none failed#{note}\n\n"
+           else
+             "### Flake check: #{Format.plural(results.size, "test")}, all stable\n\n"
+           end
+      b << "**Stopped early:** #{cell(stopped)}. The results below are partial.\n\n" unless stopped.empty?
+
+      with_why = !reasons.empty?
+      b << if with_why
+             "| Test | Location | Why picked | Failed runs | Result |\n| --- | --- | --- | --- | --- |\n"
+           else
+             "| Test | Location | Failed runs | Result |\n| --- | --- | --- | --- |\n"
+           end
+      sorted_bad(results).each do |r|
+        result = cell("#{r.status}: #{Format.verdict(r)}")
+        result = "**#{result}**" if r.fails.positive? || !r.err.empty?
+        if r.fails.positive?
+          d = Diagnose.explain(r)
+          result += ", likely #{d.cause}" if d && d.cause != "unknown"
+        end
+        cells = ["`#{cell(r.display_name)}`", "`#{r.location}`"]
+        cells << cell(reasons.fetch(r.location, "")) if with_why
+        cells << "#{r.fails}/#{r.runs}" << result
+        b << "| #{cells.join(" | ")} |\n"
+      end
+
+      results.each do |r|
+        next if r.fails.zero? && r.err.empty?
+
+        b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: details and reproduce command</summary>\n\n"
+        b << "Could not finish running it:\n\n```text\n#{r.err.strip}\n```\n\n" unless r.err.empty?
+        d = Diagnose.explain(r)
+        if d
+          ev = cell(d.evidence.join("; "))
+          ev = "#{T.must(ev[0]).upcase}#{ev[1..]}." unless ev.empty?
+          b << "**Likely cause: #{d.cause}.** #{ev}\n\n"
+          b << "What to check: #{d.advice}.\n\n"
+        end
+        if r.tallies.size > 1
+          b << "By condition: #{r.tallies.map { |t| "#{t.condition}: #{t.fails}/#{t.passes + t.fails} failed" }.join(" · ")}\n\n"
+        end
+        if r.first_failure&.any?
+          b << "First failure:\n\n```text\n"
+          Array(r.first_failure).each { |l| b << "#{l.strip}\n" }
+          b << "```\n\n"
+        end
+        b << "Reproduce:\n\n```sh\n#{r.repro}\n```\n\n" unless r.repro.empty?
+        b << "</details>\n"
+      end
+
+      how = count.positive? ? "#{count} runs per test" : "budget #{Format.duration(budget)}"
+      b << "\n<sub>#{how}, took #{Format.duration(elapsed.round)}"
+      b << ", tests affected since `#{base}`" unless base.empty?
+      b << ". Stable means no failure seen; the bound is how often it could still fail.</sub>\n"
+      b
+    end
+
+    private
+
+    # sorted_bad lists failing, flaky and errored tests first, keeping the order within each group.
+    sig { params(rs: T::Array[Runner::Result]).returns(T::Array[Runner::Result]) }
+    def sorted_bad(rs)
+      bad, good = rs.partition { |r| r.fails.positive? || !r.err.empty? }
+      bad + good
+    end
+
+    # cell makes text safe inside a Markdown table cell.
+    sig { params(s: String).returns(String) }
+    def cell(s) = s.gsub("|", "\\|").tr("\n", " ")
+
+    sig { params(s: String).returns(String) }
+    def html(s) = s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;")
+  end
+
+  # Format holds the wording shared by the terminal and Markdown reports.
+  module Format
+    class << self
+      extend T::Sig
+
+      # verdict says what the runs show about how often the test fails.
+      sig { params(r: Runner::Result).returns(String) }
+      def verdict(r)
+        case r.status
+        when "error"
+          msg = r.err.lines.first.to_s.chomp
+          return "could not run it: #{msg}" if r.runs.zero?
+
+          "could not finish running it after #{r.runs} runs: #{msg}"
+        when "skipped" then "skipped itself every run, so not checked"
+        when "stable" then "fails <#{percent(r.max_fail_rate)} of runs (95% confidence)"
+        when "flaky" then "fails about #{percent(r.fail_rate)} of runs"
+        else "fails every run"
+        end
+      end
+
+      sig { params(p: Float).returns(String) }
+      def percent(p)
+        v = 100 * p
+        if v >= 10 then format("%.0f%%", v)
+        elsif v >= 1 then format("%.1f%%", v)
+        else format("%.2f%%", v)
+        end
+      end
+
+      sig { params(n: Integer, noun: String).returns(String) }
+      def plural(n, noun) = n == 1 ? "1 #{noun}" : "#{n} #{noun}s"
+
+      # duration writes seconds as Go's time.Duration does: "1m30s", "2m0s", "1.2s", "250ms".
+      sig { params(seconds: Numeric).returns(String) }
+      def duration(seconds)
+        s = seconds.to_f
+        return "0s" if s.zero?
+        return "#{num((s * 1000).round(3).to_f)}ms" if s < 1
+
+        h = (s / 3600).floor
+        m = ((s % 3600) / 60).floor
+        rest = (s - (h * 3600) - (m * 60)).round(3)
+        out = +""
+        out << "#{h}h" if h.positive?
+        out << "#{m}m" if h.positive? || m.positive?
+        out << "#{num(rest.to_f)}s"
+      end
+
+      # parse_duration reads a duration as Go's time.ParseDuration does, e.g.
+      # "90s", "2m", "1m30s" or "500ms", or a bare number of seconds.
+      sig { params(text: String).returns(Float) }
+      def parse_duration(text)
+        t = text.strip
+        return Float(t) if t.match?(/\A\d+(\.\d+)?\z/)
+
+        parts = T.cast(t.scan(/(\d+(?:\.\d+)?)(ns|us|µs|ms|s|m|h)/), T::Array[[String, String]])
+        raise ArgumentError, "invalid duration #{text.inspect}" if parts.empty? || parts.map(&:join).join != t
+
+        unit = { "ns" => 1e-9, "us" => 1e-6, "µs" => 1e-6, "ms" => 1e-3, "s" => 1.0, "m" => 60.0, "h" => 3600.0 }
+        parts.sum(0.0) { |n, u| Float(n) * unit.fetch(u) }
+      end
+
+      private
+
+      sig { params(f: Float).returns(String) }
+      def num(f) = (f % 1).zero? ? f.to_i.to_s : f.to_s
+    end
+  end
+end

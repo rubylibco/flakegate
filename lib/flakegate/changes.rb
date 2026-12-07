@@ -1,0 +1,559 @@
+# typed: strict
+# frozen_string_literal: true
+
+require "prism"
+require "pathname"
+require "set"
+
+module Flakegate
+  # Changes finds the Ruby tests affected by a branch's changes.
+  #
+  # It does not read the diff as text. It parses the project with Prism and
+  # builds a graph of which declarations use which: methods, constants,
+  # classes and modules, and RSpec's groups, lets, hooks and shared examples,
+  # in test and non-test files. A change to any declaration marks every test
+  # that reaches it, directly or through other code.
+  #
+  # Ruby has no static types, so where Go's flakegate follows the type
+  # checker, this links a call to every method of that name, narrowed to the
+  # receiver's class when the receiver is a constant (Order.build). It errs
+  # toward picking more tests, never fewer, except for code reached only by
+  # metaprogramming (send with a computed name, define_method, method_missing).
+  module Changes
+    extend T::Sig
+
+    # Error is a failure to find the changes, such as an unknown base ref.
+    class Error < StandardError; end
+
+    # Test is one test picked for rerunning.
+    class Test < T::Struct
+      const :file, String # test file relative to the directory given to find, e.g. "spec/orders_spec.rb"
+      const :line, Integer # where the test starts
+      const :name, String # e.g. "OrderTest#test_total" or "Order#total adds items"
+      const :reason, String # "changed", or "uses changed <name>"
+    end
+
+    # ALL_LINES ends the range of an untracked file: every line is new.
+    ALL_LINES = 2_147_483_647
+
+    # LineRange is an inclusive range of line numbers in the new version of a file.
+    LineRange = T.type_alias { T::Range[Integer] }
+
+    # SKIP_DIRS are directories whose Ruby files are not the project's code or tests.
+    SKIP_DIRS = T.let(%w[vendor node_modules tmp log coverage fixtures testdata].freeze, T::Array[String])
+
+    class << self
+      extend T::Sig
+
+      # find returns the tests affected by changes since the merge base of base
+      # and HEAD, including uncommitted edits and untracked .rb files. dir must be
+      # inside a git repository; the Ruby files under dir are analyzed, and
+      # Test#file is relative to dir.
+      sig { params(dir: String, base: String, cancel: T.nilable(Cancel)).returns(T::Array[Test]) }
+      def find(dir, base, cancel: nil)
+        # Resolve symlinks so paths from git and from the file system agree (e.g. /var vs /private/var on macOS).
+        dir = File.realpath(dir)
+        root = File.realpath(git(cancel, dir, "rev-parse", "--show-toplevel"))
+        merge_base = git(cancel, root, "merge-base", base, "HEAD")
+        diff = git(cancel, root, "-c", "core.quotePath=false", "diff", "-U0",
+                   "--no-color", "--no-ext-diff", "--find-renames", merge_base, "--", "*.rb")
+        untracked = git(cancel, root, "-c", "core.quotePath=false", "ls-files",
+                        "--others", "--exclude-standard", "--", "*.rb")
+
+        changed = T.let({}, T::Hash[String, T::Array[LineRange]]) # absolute path -> ranges
+        parse_diff(diff).each { |file, ranges| changed[File.join(root, file)] = ranges }
+        untracked.split("\n").each { |f| changed[File.join(root, f)] = [1..ALL_LINES] unless f.empty? }
+        return [] if changed.empty?
+
+        listed = git(cancel, dir, "-c", "core.quotePath=false", "ls-files",
+                     "--cached", "--others", "--exclude-standard", "--", "*.rb")
+        files = listed.split("\n").map { |f| File.join(dir, f) }.select do |f|
+          File.file?(f) && !Pathname(f).relative_path_from(dir).each_filename.any? { |seg| SKIP_DIRS.include?(seg) }
+        end
+        g = Graph.build(files)
+
+        g.affected_tests(changed).filter_map do |test, cause|
+          rel = Pathname(test.file).relative_path_from(dir).to_s
+          next if rel.start_with?("..")
+
+          reason = cause.equal?(test) ? "changed" : "uses changed #{cause.name}"
+          Test.new(file: rel, line: test.first_line, name: test.name, reason: reason)
+        end
+      end
+
+      # parse_diff returns the changed line ranges, in the new version, of each
+      # file in a `git diff -U0` output. Paths are relative to the repo root.
+      sig { params(diff: String).returns(T::Hash[String, T::Array[LineRange]]) }
+      def parse_diff(diff)
+        out = T.let({}, T::Hash[String, T::Array[LineRange]])
+        file = T.let(nil, T.nilable(String))
+        in_header = T.let(false, T::Boolean)
+        diff.split("\n").each do |line|
+          if line.start_with?("diff --git ")
+            in_header = true
+            file = nil
+          elsif in_header && line.start_with?("+++ ")
+            p = line.delete_prefix("+++ ")
+            file = p == "/dev/null" ? nil : p.delete_prefix("b/") # nil: file deleted
+          elsif line.start_with?("@@ ")
+            in_header = false
+            m = HUNK_RE.match(line)
+            next if m.nil? || file.nil?
+
+            start = m[1].to_i
+            count = m[2] ? m[2].to_i : 1
+            ranges = (out[file] ||= [])
+            # Lines only deleted, just after line `start`: count that line as touched.
+            ranges << (count.zero? ? start..start : start..(start + count - 1))
+          end
+        end
+        out
+      end
+
+      private
+
+      sig { params(cancel: T.nilable(Cancel), dir: String, args: String).returns(String) }
+      def git(cancel, dir, *args)
+        res = Shell.run(["git", *args], dir: dir, cancel: cancel)
+        raise Error, "git #{args.join(" ")}: #{res.status}: #{res.stderr.strip}" unless res.success
+
+        res.stdout.strip
+      end
+    end
+
+    HUNK_RE = T.let(/\A@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/, Regexp)
+
+    # Node is one declaration: a method, a constant, a class or module, or one
+    # of RSpec's groups, lets, hooks, shared example groups and examples.
+    class Node
+      extend T::Sig
+
+      sig { returns(Symbol) }
+      attr_reader :kind # :method, :class, :const, :let, :hook, :group, :shared, :part (an example in shared examples) or :test
+
+      sig { returns(String) }
+      attr_reader :name # display name, e.g. "Order#total"
+
+      sig { returns(String) }
+      attr_reader :ident # what code refers to it by, e.g. "total"
+
+      sig { returns(String) }
+      attr_reader :owner # last segment of the enclosing class or module, e.g. "Order"; "" at the top level
+
+      sig { returns(String) }
+      attr_reader :file
+
+      sig { returns(Integer) }
+      attr_reader :first_line, :last_line, :offset
+
+      sig { returns(T::Set[Node]) }
+      attr_reader :uses
+
+      sig { params(kind: Symbol, name: String, ident: String, owner: String, file: String, loc: Prism::Location).void }
+      def initialize(kind:, name:, ident:, owner:, file:, loc:)
+        @kind = kind
+        @name = name
+        @ident = ident
+        @owner = owner
+        @file = file
+        @first_line = T.let(loc.start_line, Integer)
+        @last_line = T.let(loc.end_line, Integer)
+        @offset = T.let(loc.start_offset, Integer)
+        @uses = T.let(Set.new.compare_by_identity, T::Set[Node])
+      end
+
+      sig { returns(String) }
+      def inspect = "#<Node #{kind} #{name} #{File.basename(file)}:#{first_line}>"
+
+      sig { returns([String, String, Integer]) }
+      def sort_key = [File.dirname(file), file, offset]
+    end
+
+    # Ref is a reference found in a declaration's code, before it is resolved.
+    class Ref < T::Struct
+      const :kind, Symbol # :call, :sym, :const or :shared
+      const :name, String
+      const :scope, String, default: "" # :call: the receiver constant; :const: the full path as written
+    end
+
+    # Graph holds every declaration in the project and the declarations each one uses.
+    class Graph
+      extend T::Sig
+
+      CALLABLE = T.let(%i[method let].freeze, T::Array[Symbol])
+
+      sig { returns(T::Hash[String, T::Array[Node]]) }
+      attr_reader :by_file
+
+      # build parses files and links every declaration to the ones it uses.
+      sig { params(files: T::Array[String]).returns(Graph) }
+      def self.build(files)
+        g = new
+        files.each { |f| g.add_file(f) }
+        g.link
+        g
+      end
+
+      sig { void }
+      def initialize
+        @by_file = T.let({}, T::Hash[String, T::Array[Node]])
+        @by_ident = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[Node]])
+        @refs = T.let({}.compare_by_identity, T::Hash[Node, T::Array[Ref]])
+        # Implicit uses: an RSpec example uses its groups, a group its hooks, a
+        # Minitest test its class's setup and teardown.
+        @implicit = T.let({}.compare_by_identity, T::Hash[Node, T::Array[Node]])
+        @superclass = T.let({}, T::Hash[String, String]) # class -> superclass, by last segment
+        @mt_hooks = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[Node]]) # class -> setup and teardown
+        @mt_tests = T.let([], T::Array[[Node, String]]) # Minitest test and its class
+      end
+
+      sig { params(file: String).void }
+      def add_file(file)
+        result = Prism.parse_file(file)
+        FileWalker.new(self, file).walk(result.value)
+      end
+
+      # add records a declaration and the Prism node whose code it owns.
+      sig { params(node: Node, idents: T::Array[String]).returns(Node) }
+      def add(node, idents: [node.ident])
+        (@by_file[node.file] ||= []) << node
+        idents.uniq.each { |i| T.must(@by_ident[i]) << node }
+        @refs[node] = []
+        node
+      end
+
+      sig { params(node: Node, refs: T::Array[Ref]).void }
+      def add_refs(node, refs) = T.must(@refs[node]).concat(refs)
+
+      sig { params(user: Node, used: Node).void }
+      def implicit(user, used) = (@implicit[user] ||= []) << used
+
+      sig { params(klass: String, superclass: String).void }
+      def superclass(klass, superclass) = @superclass[klass] = superclass
+
+      sig { params(klass: String, hook: Node).void }
+      def minitest_hook(klass, hook) = T.must(@mt_hooks[klass]) << hook
+
+      sig { params(test: Node, klass: String).void }
+      def minitest_test(test, klass) = @mt_tests << [test, klass]
+
+      # link turns every reference into edges to the declarations it may mean.
+      sig { void }
+      def link
+        @refs.each do |node, refs|
+          refs.each { |ref| resolve(ref).each { |t| node.uses << t unless t.equal?(node) } }
+        end
+        @implicit.each { |user, used| used.each { |u| user.uses << u } }
+        @mt_tests.each do |test, klass|
+          seen = T.let(Set.new, T::Set[String])
+          k = T.let(klass, T.nilable(String))
+          while k && seen.add?(k)
+            T.must(@mt_hooks[k]).each { |h| test.uses << h }
+            k = @superclass[k]
+          end
+        end
+      end
+
+      # affected_tests walks back from the changed declarations to every test
+      # that uses them, and returns those tests in file and line order with the
+      # change each reaches.
+      sig { params(changed: T::Hash[String, T::Array[LineRange]]).returns(T::Array[[Node, Node]]) }
+      def affected_tests(changed)
+        users = T.let(Hash.new { |h, k| h[k] = [] }.compare_by_identity, T::Hash[Node, T::Array[Node]])
+        @by_file.each_value do |nodes|
+          nodes.each { |n| n.uses.each { |t| T.must(users[t]) << n } }
+        end
+        users.each_value { |list| list.sort_by!(&:sort_key) }
+
+        cause = T.let({}.compare_by_identity, T::Hash[Node, Node])
+        queue = T.let([], T::Array[Node])
+        changed.each do |file, ranges|
+          innermost(file, ranges).each do |n|
+            cause[n] = n
+            queue << n
+          end
+        end
+        queue.sort_by!(&:sort_key)
+        until queue.empty?
+          n = T.must(queue.shift)
+          users.fetch(n, []).each do |u|
+            next if cause.key?(u)
+
+            cause[u] = T.must(cause[n])
+            queue << u
+          end
+        end
+
+        cause.select { |n, _| n.kind == :test }.to_a.sort_by { |n, _| n.sort_key }
+      end
+
+      private
+
+      # innermost returns, for each changed line in file, the smallest
+      # declaration around it, so a change inside a method marks the method,
+      # not its class.
+      sig { params(file: String, ranges: T::Array[LineRange]).returns(T::Array[Node]) }
+      def innermost(file, ranges)
+        nodes = @by_file.fetch(file, [])
+        return [] if nodes.empty?
+
+        last = nodes.map(&:last_line).max.to_i
+        at = T.let([], T::Array[T.nilable(Node)])
+        nodes.sort_by { |n| -(n.last_line - n.first_line) }.each do |n|
+          (n.first_line..n.last_line).each { |l| at[l] = n }
+        end
+        found = T.let(Set.new.compare_by_identity, T::Set[Node])
+        ranges.each do |r|
+          lo = [r.begin, 1].max
+          hi = [r.end, last].min
+          (lo..hi).each { |l| (n = at[l]) && found << n }
+        end
+        found.to_a.sort_by(&:sort_key)
+      end
+
+      sig { params(ref: Ref).returns(T::Array[Node]) }
+      def resolve(ref)
+        cands = @by_ident.fetch(ref.name, [])
+        case ref.kind
+        when :call, :sym
+          cands = cands.select { |n| CALLABLE.include?(n.kind) }
+          unless ref.scope.empty?
+            narrowed = cands.select { |n| n.owner == ref.scope }
+            cands = narrowed unless narrowed.empty?
+          end
+          cands
+        when :const
+          cands = cands.select { |n| n.kind == :class || n.kind == :const }
+          exact = cands.select { |n| n.name == ref.scope || n.name.end_with?("::#{ref.scope}") }
+          exact.empty? ? cands : exact
+        when :shared
+          cands.select { |n| n.kind == :shared }
+        else
+          []
+        end
+      end
+    end
+
+    # FileWalker finds the declarations in one file and the references in each.
+    class FileWalker
+      extend T::Sig
+
+      GROUPS = T.let(%i[describe context feature example_group xdescribe xcontext xfeature fdescribe fcontext ffeature].freeze, T::Array[Symbol])
+      SHARED = T.let(%i[shared_examples shared_examples_for shared_context].freeze, T::Array[Symbol])
+      EXAMPLES = T.let(%i[it specify example scenario its focus fit fspecify fexample fscenario xit xspecify xexample xscenario].freeze, T::Array[Symbol])
+      LETS = T.let(%i[let let! subject subject! given given!].freeze, T::Array[Symbol])
+      HOOKS = T.let(%i[before after around prepend_before append_before prepend_after append_after].freeze, T::Array[Symbol])
+      INCLUDE_SHARED = T.let(%i[it_behaves_like it_should_behave_like include_examples include_context].freeze, T::Array[Symbol])
+      MINITEST_HOOKS = T.let(%w[setup teardown before_setup after_setup before_teardown after_teardown].freeze, T::Array[String])
+
+      # Context is where the walk is: the enclosing namespace, RSpec groups and class.
+      class Context < T::Struct
+        const :ns, T::Array[String], default: []
+        const :groups, T::Array[Node], default: [] # enclosing RSpec groups, outermost first
+        const :descs, T::Array[String], default: [] # their descriptions
+        const :shared, T::Boolean, default: false # inside shared examples
+        const :singleton, T::Boolean, default: false # inside class << self
+      end
+
+      sig { params(graph: Graph, file: String).void }
+      def initialize(graph, file)
+        @graph = graph
+        @file = file
+        @spec = T.let(file.end_with?("_spec.rb") || file.include?("/spec/"), T::Boolean)
+        base = File.basename(file)
+        @minitest = T.let(base.end_with?("_test.rb") || base.start_with?("test_"), T::Boolean)
+        @own = T.let(Set.new.compare_by_identity, T::Set[Prism::Node]) # Prism nodes that are declarations
+        @scans = T.let([], T::Array[[Node, Prism::Node]])
+      end
+
+      sig { params(program: Prism::Node).void }
+      def walk(program)
+        visit(program, Context.new)
+        @scans.each { |node, root| @graph.add_refs(node, scan(root)) }
+      end
+
+      private
+
+      sig { params(node: T.nilable(Prism::Node), ctx: Context).void }
+      def visit(node, ctx)
+        return if node.nil?
+
+        case node
+        when Prism::ClassNode, Prism::ModuleNode
+          visit_namespace(node, ctx)
+        when Prism::SingletonClassNode
+          visit(node.body, Context.new(ns: ctx.ns, groups: ctx.groups, descs: ctx.descs, shared: ctx.shared, singleton: true))
+        when Prism::DefNode
+          visit_def(node, ctx)
+        when Prism::ConstantWriteNode, Prism::ConstantOrWriteNode
+          declare(:const, node, name: qualify(ctx, node.name.to_s), ident: node.name.to_s, ctx: ctx)
+        when Prism::ConstantPathWriteNode
+          name = node.target.name.to_s
+          declare(:const, node, name: qualify(ctx, node.target.slice), ident: name, ctx: ctx)
+        when Prism::CallNode
+          visit_call(node, ctx)
+        else
+          node.compact_child_nodes.each { |c| visit(c, ctx) }
+        end
+      end
+
+      sig { params(node: T.any(Prism::ClassNode, Prism::ModuleNode), ctx: Context).void }
+      def visit_namespace(node, ctx)
+        path = node.constant_path.slice
+        full = qualify(ctx, path)
+        ident = path.split("::").last.to_s
+        declare(:class, node, name: full, ident: ident, ctx: ctx)
+        if node.is_a?(Prism::ClassNode) && node.superclass
+          @graph.superclass(ident, T.must(node.superclass).slice.split("::").last.to_s)
+        end
+        inner = Context.new(ns: [*ctx.ns, *path.split("::")], groups: ctx.groups, descs: ctx.descs, shared: ctx.shared)
+        visit(node.body, inner)
+      end
+
+      sig { params(node: Prism::DefNode, ctx: Context).void }
+      def visit_def(node, ctx)
+        name = node.name.to_s
+        klass = ctx.ns.join("::")
+        singleton = ctx.singleton || node.receiver.is_a?(Prism::SelfNode)
+        display = klass.empty? ? name : "#{klass}#{singleton ? "." : "#"}#{name}"
+        if @minitest && !klass.empty? && name.start_with?("test_") && ctx.groups.empty?
+          test = declare(:test, node, name: "#{klass}##{name}", ident: name, ctx: ctx)
+          @graph.minitest_test(test, ctx.ns.last.to_s)
+          return
+        end
+        n = declare(:method, node, name: display, ident: name, ctx: ctx)
+        @graph.minitest_hook(ctx.ns.last.to_s, n) if MINITEST_HOOKS.include?(name) && !klass.empty?
+      end
+
+      sig { params(node: Prism::CallNode, ctx: Context).void }
+      def visit_call(node, ctx)
+        name = node.name
+        block = node.block
+        rspec_receiver = node.receiver.nil? || (node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver&.slice == "RSpec")
+        rspec = rspec_receiver && (@spec || !ctx.groups.empty? || !node.receiver.nil?)
+        unless block.is_a?(Prism::BlockNode)
+          node.compact_child_nodes.each { |c| visit(c, ctx) }
+          return
+        end
+
+        desc = description(node)
+        if rspec && GROUPS.include?(name)
+          group = declare(:group, node, name: "describe #{join_desc([*ctx.descs, desc])}", ident: "", ctx: ctx, scan: false)
+          @scans << [group, node] # its arguments and the calls in its body, such as it_behaves_like
+          visit(block.body, Context.new(ns: ctx.ns, groups: [*ctx.groups, group], descs: [*ctx.descs, desc], shared: ctx.shared))
+        elsif rspec && SHARED.include?(name)
+          shared = declare(:shared, node, name: "#{name} #{desc}", ident: string_arg(node), ctx: ctx, scan: false)
+          @scans << [shared, node]
+          visit(block.body, Context.new(ns: ctx.ns, groups: [*ctx.groups, shared], descs: [*ctx.descs, desc], shared: true))
+        elsif rspec && EXAMPLES.include?(name) && !ctx.groups.empty?
+          full = join_desc([*ctx.descs, desc])
+          if ctx.shared
+            part = declare(:part, node, name: "example #{full.inspect}", ident: "", ctx: ctx)
+            @graph.implicit(T.must(ctx.groups.last), part)
+          else
+            test = declare(:test, node, name: full, ident: "", ctx: ctx)
+            ctx.groups.each { |g| @graph.implicit(test, g) }
+          end
+          visit(block.body, ctx)
+        elsif rspec && LETS.include?(name) && !ctx.groups.empty?
+          sym = node.arguments&.arguments&.first
+          let_name = sym.is_a?(Prism::SymbolNode) ? sym.unescaped : "subject"
+          idents = name.to_s.start_with?("subject") ? [let_name, "subject"] : [let_name]
+          declare(:let, node, name: "#{name}(:#{let_name}) in #{join_desc(ctx.descs)}", ident: let_name, ctx: ctx, idents: idents)
+          visit(block.body, ctx)
+        elsif rspec && HOOKS.include?(name) && !ctx.groups.empty?
+          hook = declare(:hook, node, name: "#{name} hook in #{join_desc(ctx.descs)}", ident: "", ctx: ctx)
+          @graph.implicit(T.must(ctx.groups.last), hook)
+          visit(block.body, ctx)
+        elsif @minitest && node.receiver.nil? && name == :test && ctx.groups.empty? && !ctx.ns.empty?
+          # ActiveSupport::TestCase's test "does a thing" do ... end defines test_does_a_thing.
+          klass = ctx.ns.join("::")
+          test = declare(:test, node, name: "#{klass}#test_#{string_arg(node).gsub(/\s+/, "_")}", ident: "", ctx: ctx)
+          @graph.minitest_test(test, ctx.ns.last.to_s)
+          visit(block.body, ctx)
+        elsif @minitest && node.receiver.nil? && %i[setup teardown].include?(name) && !ctx.ns.empty?
+          hook = declare(:hook, node, name: "#{name} in #{ctx.ns.join("::")}", ident: "", ctx: ctx)
+          @graph.minitest_hook(ctx.ns.last.to_s, hook)
+          visit(block.body, ctx)
+        else
+          node.compact_child_nodes.each { |c| visit(c, ctx) }
+        end
+      end
+
+      sig do
+        params(kind: Symbol, node: Prism::Node, name: String, ident: String, ctx: Context,
+               scan: T::Boolean, idents: T.nilable(T::Array[String])).returns(Node)
+      end
+      def declare(kind, node, name:, ident:, ctx:, scan: true, idents: nil)
+        n = Node.new(kind: kind, name: name, ident: ident, owner: ctx.ns.last.to_s, file: @file, loc: node.location)
+        @graph.add(n, idents: (idents || [ident]).reject(&:empty?))
+        @own << node
+        @scans << [n, node] if scan
+        n
+      end
+
+      # scan collects the references in a declaration's own code, leaving out
+      # the declarations nested in it, which have their own.
+      sig { params(root: Prism::Node).returns(T::Array[Ref]) }
+      def scan(root)
+        refs = T.let([], T::Array[Ref])
+        stack = T.let([root], T::Array[Prism::Node])
+        until stack.empty?
+          node = T.must(stack.pop)
+          next if !node.equal?(root) && @own.include?(node)
+
+          case node
+          when Prism::CallNode
+            recv = node.receiver
+            scope = recv.is_a?(Prism::ConstantReadNode) || recv.is_a?(Prism::ConstantPathNode) ? recv.slice.split("::").last.to_s : ""
+            refs << Ref.new(kind: :call, name: node.name.to_s, scope: scope)
+            refs << Ref.new(kind: :call, name: "initialize", scope: scope) if node.name == :new && !scope.empty?
+            refs << Ref.new(kind: :shared, name: string_arg(node)) if INCLUDE_SHARED.include?(node.name)
+          when Prism::SymbolNode
+            refs << Ref.new(kind: :sym, name: node.unescaped)
+          when Prism::ConstantReadNode
+            refs << Ref.new(kind: :const, name: node.name.to_s, scope: node.name.to_s)
+          when Prism::ConstantPathNode
+            refs << Ref.new(kind: :const, name: node.name.to_s, scope: node.slice.delete_prefix("::"))
+            next # Order::Item refers to Item, not to Order's own code
+          end
+          stack.concat(node.compact_child_nodes)
+        end
+        refs
+      end
+
+      sig { params(ctx: Context, name: String).returns(String) }
+      def qualify(ctx, name) = name.start_with?("::") ? name.delete_prefix("::") : [*ctx.ns, name].join("::")
+
+      # description is what an RSpec call describes: its string, constant or symbol.
+      sig { params(node: Prism::CallNode).returns(String) }
+      def description(node)
+        arg = node.arguments&.arguments&.first
+        case arg
+        when Prism::StringNode then arg.unescaped
+        when Prism::SymbolNode then ":#{arg.unescaped}"
+        when nil then ""
+        else arg.slice
+        end
+      end
+
+      sig { params(node: Prism::CallNode).returns(String) }
+      def string_arg(node)
+        arg = node.arguments&.arguments&.first
+        case arg
+        when Prism::StringNode, Prism::SymbolNode then arg.unescaped
+        else ""
+        end
+      end
+
+      # join_desc joins descriptions as RSpec's full_description does: with
+      # spaces, except before "#", "." and "::".
+      sig { params(descs: T::Array[String]).returns(String) }
+      def join_desc(descs)
+        descs.reject(&:empty?).each_with_index.map do |d, i|
+          i.positive? && !d.start_with?("#", ".", "::") ? " #{d}" : d
+        end.join
+      end
+    end
+  end
+end

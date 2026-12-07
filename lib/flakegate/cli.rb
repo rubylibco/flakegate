@@ -1,0 +1,251 @@
+# typed: strict
+# frozen_string_literal: true
+
+module Flakegate
+  # CLI is the flakegate command: it reruns Ruby tests many times and reports
+  # which ones are flaky.
+  #
+  # With no -test flag it reruns the tests affected by the current branch,
+  # spending a time budget across them:
+  #
+  #   flakegate -base main -budget 2m
+  #
+  # Or name the tests yourself, and run each a fixed number of times:
+  #
+  #   flakegate -test spec/orders_spec.rb:12,test/orders_test.rb:test_total -count 50
+  #
+  # To replay a failure seen under CPU stress, run any command while every CPU is busy:
+  #
+  #   flakegate stress -- bundle exec rspec spec/orders_spec.rb --seed 4242
+  module CLI
+    class << self
+      extend T::Sig
+
+      sig { params(argv: T::Array[String]).returns(T.noreturn) }
+      def main(argv)
+        cancel = Cancel.new
+        trap("INT") { cancel.cancel!("interrupted") }
+        exit(run(argv, $stdout, $stderr, cancel: cancel))
+      end
+
+      # run returns the exit code: 0 all stable, 1 a test failed at least once, 2
+      # usage or run error, including a test it could not finish running.
+      sig { params(args: T::Array[String], stdout: T.any(IO, StringIO), stderr: T.any(IO, StringIO), cancel: Cancel).returns(Integer) }
+      def run(args, stdout, stderr, cancel: Cancel.new)
+        return run_stress(T.must(args[1..]), stdout, stderr) if args.first == "stress"
+
+        fs = Flags.new("flakegate", stderr)
+        fs.define("base", :string, "main", "git ref to compare against; tests affected since its merge base are rerun")
+        fs.define("file", :string, "", "test file the -test names are in, e.g. spec/orders_spec.rb (with -test)")
+        fs.define("test", :string, "", "comma-separated tests to rerun instead of finding changed tests: " \
+                                       "FILE:LINE, FILE:test_name, or names in -file")
+        fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
+        fs.define("max-runs", :int, 1000, "most runs per test within the budget")
+        fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress")
+        fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
+        fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
+        fs.define("ruby", :string, "", "command that runs Ruby in the project (default \"bundle exec ruby\" with a Gemfile, else ruby)")
+        begin
+          fs.parse(args)
+        rescue Flags::Error, Flags::Help
+          return 2
+        end
+        base = fs.string("base")
+        budget = fs.duration("budget")
+        max_runs = fs.int("max-runs")
+        count = fs.int("count")
+        if count.negative? || !budget.positive? || max_runs < 1
+          stderr.puts "flakegate: -count must be at least 0, -budget positive and -max-runs at least 1"
+          return 2
+        end
+        begin
+          condition = Runner::Condition.parse(fs.string("condition"))
+        rescue ArgumentError => e
+          stderr.puts "flakegate: -condition: #{e.message}"
+          return 2
+        end
+        ruby = fs.string("ruby").empty? ? nil : fs.string("ruby").split
+
+        names = fs.string("test").split(/,(?![^\[]*\])/).map(&:strip).reject(&:empty?)
+
+        md = MdReport.new(base: base, budget: budget, count: count)
+        markdown = fs.string("markdown")
+
+        targets = T.let([], T::Array[Runner::Target])
+        if names.empty?
+          begin
+            found = Changes.find(".", base, cancel: cancel)
+          rescue Changes::Error, Cancelled => e
+            stderr.puts "flakegate: #{e.message}"
+            return 2
+          end
+          if found.empty?
+            stdout.puts "no affected tests since #{base}"
+            return write_markdown(markdown, md, stderr) ? 0 : 2
+          end
+          stdout.puts "#{Format.plural(found.size, "test")} affected since #{base}:"
+          rows = found.map do |t|
+            targets << Runner::Target.new(file: t.file, test: t.line.to_s)
+            md.reasons[Runner.location(t.file, t.line.to_s)] = t.reason
+            ["  #{Runner.location(t.file, t.line.to_s)}", t.name, t.reason]
+          end
+          stdout.print table(rows)
+          stdout.puts
+        else
+          md.base = ""
+          names.each do |n|
+            file, test = Runner.split_location(n) || [fs.string("file"), n]
+            if file.empty?
+              stderr.puts "flakegate: -test #{n}: give it as FILE:LINE or FILE:name, or name the file with -file"
+              return 2
+            end
+            targets << Runner::Target.new(file: file, test: test)
+          end
+        end
+
+        start = Runner.now
+        stopped = T.let(nil, T.nilable(String))
+        begin
+          results, stopped = if count.positive?
+                               run_count(targets, count, condition, ruby, cancel)
+                             else
+                               Runner.run_budget(targets, Runner::Budget.new(
+                                 total: budget, max_runs: max_runs, conditions: conditions(fs.bool("stress")), ruby: ruby
+                               ), cancel: cancel)
+                             end
+        rescue Runner::Error, Cancelled => e
+          stderr.puts "flakegate: #{e.message}"
+          return 2
+        end
+        if results.empty? && stopped
+          stderr.puts "flakegate: #{stopped}"
+          return 2
+        end
+
+        code = 0
+        rows = results.map do |r|
+          code = 1 if r.fails.positive? && code.zero?
+          code = 2 unless r.err.empty?
+          [r.location, r.display_name, "#{r.fails}/#{r.runs} failed", r.status, Format.verdict(r)]
+        end
+        stdout.print table(rows)
+        results.each { |r| print_details(stdout, r) if r.fails.positive? || !r.err.empty? }
+        md.results = results
+        md.elapsed = Runner.now - start
+        stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
+        if stopped # stopped early, e.g. interrupted: the results above are partial
+          md.stopped = "stopped early after #{results.size} of #{Format.plural(targets.size, "test")}: #{stopped}"
+          stderr.puts "flakegate: #{md.stopped}"
+          code = 2
+        end
+        return 2 unless write_markdown(markdown, md, stderr)
+
+        code
+      end
+
+      # run_stress runs a command while every CPU is kept busy, and returns its exit code.
+      sig { params(args: T::Array[String], stdout: T.any(IO, StringIO), stderr: T.any(IO, StringIO)).returns(Integer) }
+      def run_stress(args, stdout, stderr)
+        args = T.must(args[1..]) if args.first == "--"
+        if args.empty?
+          stderr.puts "usage: flakegate stress -- <command> [args...]"
+          return 2
+        end
+        stop = Runner.stress(Runner.cpus)
+        begin
+          if stdout.is_a?(IO) && stderr.is_a?(IO)
+            pid = T.unsafe(Process).spawn(*args, out: stdout, err: stderr)
+          else # copy into the given writers, e.g. in tests
+            r_out, w_out = IO.pipe
+            r_err, w_err = IO.pipe
+            pid = T.unsafe(Process).spawn(*args, out: w_out, err: w_err)
+            [w_out, w_err].each(&:close)
+            copy_err = Thread.new { stderr.write(r_err.read) }
+            stdout.write(r_out.read)
+            copy_err.join
+          end
+          T.must(Process.wait2(pid)).last.exitstatus || 2
+        rescue SystemCallError => e
+          stderr.puts "flakegate stress: #{e.message}"
+          2
+        ensure
+          stop.call
+        end
+      end
+
+      # conditions are the settings budget runs rotate through: the test alone,
+      # the test with the rest of its file in a random order, and optionally
+      # the test alone while every CPU is kept busy.
+      sig { params(stress: T::Boolean).returns(T::Array[Runner::Condition]) }
+      def conditions(stress)
+        cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
+        cs
+      end
+
+      private
+
+      # write_markdown writes the Markdown report to path, if one was given.
+      sig { params(path: String, md: MdReport, stderr: T.any(IO, StringIO)).returns(T::Boolean) }
+      def write_markdown(path, md, stderr)
+        File.write(path, md.to_s) unless path.empty?
+        true
+      rescue SystemCallError => e
+        stderr.puts "flakegate: #{e.message}"
+        false
+      end
+
+      # print_details explains a failing test: where it fails, what it printed, and how to replay it.
+      sig { params(w: T.any(IO, StringIO), r: Runner::Result).void }
+      def print_details(w, r)
+        w.puts "\n#{r.display_name} #{r.status}"
+        unless r.err.empty?
+          w.puts "  could not finish running it:"
+          r.err.strip.lines.each { |l| w.puts "    #{l.chomp}" }
+        end
+        if (d = Diagnose.explain(r))
+          w.puts "  likely cause: #{d}"
+          w.puts "  what to check: #{d.advice}"
+        end
+        if r.tallies.size > 1
+          w.puts "  by condition: #{r.tallies.map { |t| "#{t.condition} #{t.fails}/#{t.passes + t.fails} failed" }.join(", ")}"
+        end
+        if r.first_failure&.any?
+          w.puts "  first failure:"
+          Array(r.first_failure).each { |l| w.puts "    #{l.strip}" }
+        end
+        w.puts "  reproduce: #{r.repro}" unless r.repro.empty?
+      end
+
+      # run_count runs each file's targets in one driver call, count times each.
+      sig { params(targets: T::Array[Runner::Target], count: Integer, cond: Runner::Condition, ruby: T.nilable(T::Array[String]), cancel: Cancel).returns([T::Array[Runner::Result], T.nilable(String)]) }
+      def run_count(targets, count, cond, ruby, cancel)
+        results = T.let([], T::Array[Runner::Result])
+        targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
+          tests = ts.map(&:test)
+          begin
+            results.concat(Runner.run(Runner::Options.new(dir: dir, file: file, tests: tests, count: count,
+                                                          condition: cond, ruby: ruby, cancel: cancel)))
+          rescue Cancelled => e
+            return [results, e.message]
+          rescue Runner::Error => e # record it on this file's tests and go on with the others
+            results.concat(tests.map { |t| Runner::Result.new(file: file, test: t, err: e.message) })
+          end
+        end
+        [results, nil]
+      end
+
+      # table lays rows out in columns two spaces apart, like Go's tabwriter.
+      sig { params(rows: T::Array[T::Array[String]]).returns(String) }
+      def table(rows)
+        widths = T.let([], T::Array[Integer])
+        rows.each { |row| T.must(row[0..-2]).each_with_index { |c, i| widths[i] = [widths[i] || 0, c.size].max } }
+        rows.map do |row|
+          cells = row.each_with_index.map { |c, i| i < row.size - 1 ? c.ljust(T.must(widths[i]) + 2) : c }
+          "#{cells.join}\n"
+        end.join
+      end
+    end
+  end
+end

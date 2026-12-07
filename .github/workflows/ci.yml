@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (Ruby ${{ matrix.ruby }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.3", "3.4", "4.0"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler-cache: true
+      - name: Type-check
+        run: bundle exec srb tc
+      - run: bundle exec rake test
+
+  # The action must install for callers on the oldest Ruby it supports.
+  install-as-action:
+    name: install as the action does
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+      - name: Build and install as action.yml does
+        run: |
+          gem build flakegate.gemspec --output "$RUNNER_TEMP/flakegate.gem"
+          gem install --no-document "$RUNNER_TEMP/flakegate.gem"
+          flakegate -h 2>&1 | grep -q -- '-budget'
+
+  # Run flakegate on its own pull requests, using the action in this repo.
+  flakegate:
+    name: flakegate
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.0"
+          bundler-cache: true
+      - uses: ./
+        with:
+          budget: 3m
+          fail-on-flaky: "false" # report only, until its own timing-based tests are proven on CI runners

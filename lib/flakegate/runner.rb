@@ -1,0 +1,501 @@
+# typed: strict
+# frozen_string_literal: true
+
+require "json"
+require "rbconfig"
+require "tempfile"
+
+module Flakegate
+  # Runner reruns Ruby tests many times and counts how often each one fails.
+  #
+  # Ruby test frameworks have nothing like `go test -count`, and starting a
+  # process per run would spend the budget booting the app. So each call starts
+  # one process running a small driver (lib/flakegate/driver), which loads the
+  # test file once and reruns the tests inside it, writing one JSON event per
+  # run, like `go test -json`.
+  module Runner
+    extend T::Sig
+
+    # Scope is what else runs alongside a test.
+    class Scope < T::Enum
+      enums do
+        # Only this test. Shows flakiness that comes from the test itself.
+        Alone = new("alone")
+        # The whole file in a random order, counting only this test. Shows
+        # flakiness from state another test leaves behind (test order dependence).
+        WithFile = new("file")
+      end
+    end
+
+    # Condition is a setting tests are run under to expose different kinds of flakiness.
+    class Condition < T::Struct
+      extend T::Sig
+
+      const :scope, Scope, default: Scope::Alone
+      # Keep every CPU busy while the test runs, so timing bugs show up (as in Shaker, ICSME 2020).
+      const :stress, T::Boolean, default: false
+
+      sig { returns(String) }
+      def to_s
+        stress ? "#{scope.serialize},stress" : scope.serialize
+      end
+
+      sig { params(other: T.untyped).returns(T::Boolean) }
+      def ==(other)
+        return false unless other.is_a?(Condition)
+
+        other.scope == scope && other.stress == stress
+      end
+      alias eql? ==
+
+      sig { returns(Integer) }
+      def hash = [scope, stress].hash
+
+      # parse reads a condition as to_s writes it, e.g. "alone" or "file,stress".
+      sig { params(text: String).returns(Condition) }
+      def self.parse(text)
+        name, *rest = text.split(/[,+]/).map(&:strip)
+        scope = Scope.try_deserialize(name)
+        raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress" if scope.nil? || (rest - ["stress"]).any?
+
+        new(scope: scope, stress: rest.include?("stress"))
+      end
+    end
+
+    # Tally counts the runs of a test under one condition.
+    class Tally < T::Struct
+      const :condition, Condition
+      prop :passes, Integer, default: 0
+      prop :fails, Integer, default: 0
+    end
+
+    # Result is the outcome of all runs of one test.
+    class Result < T::Struct
+      extend T::Sig
+
+      const :file, String # test file, relative to the project, e.g. "spec/orders_spec.rb"
+      const :test, String # the test as given: a line, a name or an RSpec id, e.g. "12"
+      prop :name, String, default: "" # what the test framework calls it, e.g. "Order#total adds items"
+      prop :passes, Integer, default: 0
+      prop :fails, Integer, default: 0
+      prop :skips, Integer, default: 0 # runs where the test skipped itself; not counted in runs
+      prop :tallies, T::Array[Tally], default: [] # runs per condition, in the order first run
+      prop :first_failure, T.nilable(T::Array[String]) # the failure message from its first failed run
+      prop :repro, String, default: "" # a command that replays the first failed run
+      prop :err, String, default: "" # why flakegate could not finish checking this test; empty if it did
+      # seconds the runs took inside the test process, without loading it; for
+      # a test run with its file, this includes the rest of the file's tests.
+      prop :seconds, Float, default: 0.0
+
+      # display_name is the test's name, or its location until the framework named it.
+      sig { returns(String) }
+      def display_name = name.empty? ? test : name
+
+      # location is the file and test, e.g. "spec/orders_spec.rb:12".
+      sig { returns(String) }
+      def location = Runner.location(file, test)
+
+      # runs is the number of runs that finished.
+      sig { returns(Integer) }
+      def runs = passes + fails
+
+      # status is "stable" (never failed), "flaky" (failed sometimes), "failing"
+      # (failed every run), "skipped" (skipped itself every run, so it was not
+      # checked) or "error" (flakegate could not finish running it; see err).
+      sig { returns(String) }
+      def status
+        if !err.empty? then "error"
+        elsif runs.zero? && skips.positive? then "skipped"
+        elsif fails.zero? then "stable"
+        elsif passes.zero? then "failing"
+        else "flaky"
+        end
+      end
+
+      # fail_rate is the share of runs that failed.
+      sig { returns(Float) }
+      def fail_rate
+        return 0.0 if runs.zero?
+
+        fails.to_f / runs
+      end
+
+      # max_fail_rate is, for a test that never failed, the highest failure rate
+      # still consistent with that at 95% confidence: the p where (1-p)^runs = 0.05.
+      # About 3/runs; 0 failures in 200 runs gives 1.5%.
+      sig { returns(Float) }
+      def max_fail_rate
+        return 1.0 if runs.zero?
+
+        1 - (0.05**(1.0 / runs))
+      end
+
+      # add merges the runs in other into this result, keeping its first failure if it has one.
+      sig { params(other: Result).void }
+      def add(other)
+        self.passes += other.passes
+        self.fails += other.fails
+        self.skips += other.skips
+        self.seconds += other.seconds
+        self.name = other.name if name.empty?
+        if first_failure.nil? && !other.first_failure.nil?
+          self.first_failure = other.first_failure
+          self.repro = other.repro
+        end
+        other.tallies.each do |t|
+          mine = tallies.find { |m| m.condition == t.condition }
+          if mine
+            mine.passes += t.passes
+            mine.fails += t.fails
+          else
+            tallies << Tally.new(condition: t.condition, passes: t.passes, fails: t.fails)
+          end
+        end
+      end
+    end
+
+    # Options says which tests in one file to rerun, and how many times.
+    class Options < T::Struct
+      const :file, String # test file relative to dir, e.g. "spec/orders_spec.rb"
+      const :tests, T::Array[String] # tests in the file: lines, names or RSpec ids
+      const :count, Integer # runs per test
+      const :dir, String, default: "." # the project's root
+      const :timeout, T.nilable(Float) # seconds for the whole call; nil means no limit
+      const :condition, Condition, default: Condition.new
+      const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
+      const :cancel, T.nilable(Cancel)
+    end
+
+    # Error is a failure to run tests, as opposed to tests that failed.
+    class Error < StandardError; end
+
+    # Target is one test in one file.
+    class Target < T::Struct
+      extend T::Sig
+
+      const :file, String # test file relative to dir
+      const :test, String # a line, a name or an RSpec id
+      const :dir, String, default: "." # the project's root
+    end
+
+    # Budget says how to spend time across targets.
+    class Budget < T::Struct
+      const :total, Float # seconds
+      const :max_runs, Integer # most runs per test
+      const :conditions, T::Array[Condition], default: [] # rotated round by round; empty means one default condition
+      const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
+    end
+
+    # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
+    STOP_AFTER_FAILS = 3
+    # MIN_RUNS_PER_CONDITION is how many runs each condition gets before a flaky
+    # test stops, so the report can say which conditions it fails under.
+    MIN_RUNS_PER_CONDITION = 20
+
+    # MAX_FAILURE_LINES caps how much of a failed run's output is kept.
+    MAX_FAILURE_LINES = 8
+
+    DRIVERS = T.let({
+      rspec: File.expand_path("driver/rspec.rb", __dir__),
+      minitest: File.expand_path("driver/minitest.rb", __dir__),
+    }.freeze, T::Hash[Symbol, String])
+
+    class << self
+      extend T::Sig
+
+      # framework says which test framework runs file: RSpec for *_spec.rb, otherwise Minitest.
+      sig { params(file: String).returns(Symbol) }
+      def framework(file) = file.end_with?("_spec.rb") ? :rspec : :minitest
+
+      # location joins a file and a test in it: "spec/a_spec.rb:12", "test/a_test.rb:test_x".
+      sig { params(file: String, test: String).returns(String) }
+      def location(file, test) = test.start_with?("[") ? "#{file}#{test}" : "#{file}:#{test}"
+
+      # split_location splits "spec/a_spec.rb:12", "test/a_test.rb:ATest#test_x" or
+      # "spec/a_spec.rb[1:2]" into the file and the test, or returns nil.
+      sig { params(text: String).returns(T.nilable([String, String])) }
+      def split_location(text)
+        m = /\A(.+?\.rb)(?::(.+)|(\[[\d:,]+\]))\z/.match(text.strip)
+        return nil unless m
+
+        [T.must(m[1]), T.must(m[2] || m[3])]
+      end
+
+      # run runs the tests count times each and returns one Result per test, in
+      # the order given. It raises Error if the tests could not be run.
+      sig { params(opts: Options).returns(T::Array[Result]) }
+      def run(opts)
+        raise Error, "no tests given" if opts.tests.empty?
+        raise Error, "count must be at least 1, got #{opts.count}" if opts.count < 1
+
+        cond = opts.condition
+        out = drive(opts, mode: "run")
+        by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
+        seconds = out.events.select { |ev| ev["event"] == "timing" }.sum(0.0) { |ev| ev["seconds"].to_f }
+        by_test.each_value { |r| r.seconds = seconds }
+        out.events.each do |ev|
+          r = by_test[ev["test"].to_s]
+          next unless r
+
+          case ev["event"]
+          when "found"
+            r.name = ev["name"].to_s
+          when "pass"
+            r.passes += 1
+          when "skip"
+            r.skips += 1
+          when "fail"
+            r.fails += 1
+            if r.first_failure.nil?
+              r.first_failure = Array(ev["output"]).map(&:to_s).first(MAX_FAILURE_LINES)
+              r.repro = repro(opts, r, ev["seed"]&.to_s)
+            end
+          end
+        end
+
+        results = opts.tests.map do |t|
+          r = T.must(by_test[t])
+          r.tallies = [Tally.new(condition: cond, passes: r.passes, fails: r.fails)]
+          r
+        end
+        missing = results.select { |r| r.runs.zero? && r.skips.zero? }
+        if missing.size == results.size && !out.ok
+          raise Error, "#{opts.file} failed before running any test: #{out.status}\n#{out.message}".strip
+        end
+        unless missing.empty?
+          raise Error, "tests not found in #{opts.file}: #{missing.map(&:test).join(", ")}#{out.why_missing(missing.map(&:test))}"
+        end
+
+        results
+      end
+
+      # missing returns which of tests are not in file, after loading it without
+      # running any test, like `go test -list`. It raises Error if the file does not load.
+      # Found tests' names are stored in names, by test.
+      sig { params(dir: String, file: String, tests: T::Array[String], names: T::Hash[String, String], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(T::Array[String]) }
+      def missing(dir, file, tests, names: {}, ruby: nil, cancel: nil)
+        opts = Options.new(dir: dir, file: file, tests: tests, count: 1, ruby: ruby, cancel: cancel)
+        out = drive(opts, mode: "list")
+        found = out.events.select { |ev| ev["event"] == "found" }
+        raise Error, "listing tests in #{file}: #{out.status}\n#{out.message}".strip if found.empty? && !out.ok
+
+        found.each { |ev| names[ev["test"].to_s] = ev["name"].to_s }
+        tests.reject { |t| names.key?(t) }
+      end
+
+      # stress keeps n CPUs busy until the returned proc is called. The busy
+      # loops are separate processes, since Ruby threads hold one lock and would
+      # keep only one CPU busy. They compete with the test process for CPU time,
+      # delaying its threads and timers the way a loaded CI machine does.
+      sig { params(n: Integer).returns(T.proc.void) }
+      def stress(n)
+        pids = Array.new(n) do
+          Process.spawn(RbConfig.ruby, "-e", "x = 0; loop { x = (x + 1) & 0xffff }",
+                        in: File::NULL, out: File::NULL, err: File::NULL)
+        end
+        lambda do
+          pids.each { |pid| Process.kill("KILL", pid) rescue nil } # rubocop:disable Style/RescueModifier
+          pids.each { |pid| Process.wait(pid) rescue nil } # rubocop:disable Style/RescueModifier
+        end
+      end
+
+      # cpus is the number of CPUs to keep busy under stress.
+      sig { returns(Integer) }
+      def cpus
+        require "etc"
+        Etc.nprocessors
+      end
+
+      # ruby_command is how to run Ruby in the project at dir: through Bundler
+      # when it has a Gemfile, so its gems load as they do in its own test runs.
+      sig { params(dir: String).returns(T::Array[String]) }
+      def ruby_command(dir)
+        File.exist?(File.join(dir, "Gemfile")) ? %w[bundle exec ruby] : [RbConfig.ruby]
+      end
+
+      # run_budget spends about budget.total seconds rerunning the targets, one at
+      # a time. Each gets an equal share of the time left when its turn comes, so
+      # time one test does not use (it is fast, or settled early) goes to the
+      # tests after it. Within its share a test runs in rounds, rotating through
+      # the conditions and sized from the time per run measured under each, so
+      # fast tests get many runs and slow ones few, up to budget.max_runs each.
+      #
+      # Tests are checked before any run, so a typo or a file that does not load
+      # fails in seconds, not after the budget. A test that errors later gets err
+      # set and the rest still run. If cancel fires, run_budget returns the
+      # results so far along with the reason (a String); otherwise the reason is nil.
+      sig { params(targets: T::Array[Target], budget: Budget, cancel: T.nilable(Cancel)).returns([T::Array[Result], T.nilable(String)]) }
+      def run_budget(targets, budget, cancel: nil)
+        raise Error, "budget must be positive, got #{budget.total}" unless budget.total.positive?
+        raise Error, "max runs must be at least 1, got #{budget.max_runs}" if budget.max_runs < 1
+
+        conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
+        names = check_targets(targets, ruby: budget.ruby, cancel: cancel)
+        deadline = now + budget.total
+        results = T.let([], T::Array[Result])
+        targets.each_with_index do |t, i|
+          share = (deadline - now) / (targets.size - i)
+          r = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
+          begin
+            run_for(r, t, share, budget, conditions, cancel)
+          rescue Cancelled => e
+            results << r if r.runs.positive? || r.skips.positive?
+            return [results, e.message]
+          rescue Error => e
+            r.err = e.message
+          end
+          results << r
+        end
+        [results, nil]
+      end
+
+      # now is a monotonic clock in seconds.
+      sig { returns(Float) }
+      def now = Process.clock_gettime(Process::CLOCK_MONOTONIC).to_f
+
+      private
+
+      # check_targets raises Error if any target's test is not in its file, and
+      # returns the found tests' names by [dir, file, test].
+      sig { params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(T::Hash[[String, String, String], String]) }
+      def check_targets(targets, ruby:, cancel:)
+        names = T.let({}, T::Hash[[String, String, String], String])
+        targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
+          found = T.let({}, T::Hash[String, String])
+          missing = missing(dir, file, ts.map(&:test), names: found, ruby: ruby, cancel: cancel)
+          raise Error, "tests not found in #{file}: #{missing.join(", ")}" unless missing.empty?
+
+          found.each { |test, name| names[[dir, file, test]] = name }
+        end
+        names
+      end
+
+      # run_for runs one target within share seconds, adding its runs to total.
+      sig { params(total: Result, t: Target, share: Float, b: Budget, conditions: T::Array[Condition], cancel: T.nilable(Cancel)).void }
+      def run_for(total, t, share, b, conditions, cancel)
+        n = conditions.size
+        cap_per = [b.max_runs / n, 1].max # runs allowed per condition, so the total stays within max_runs
+        per_run = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds per run under each condition; 0 = not yet
+        overhead = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds to start the test process and load the tests
+        runs = T.let(Array.new(n, 0), T::Array[Integer])
+        start = now
+        round_budget = 0.0
+        round = 0
+        loop do
+          ci = round % n
+          round_budget = (share - (now - start)) / n if ci.zero? # a new cycle: split what is left evenly
+          left = share - (now - start)
+          one = T.must(per_run[ci]) + T.must(overhead[ci]) # time for a round of one run
+          return if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
+
+          round += 1
+          count = 1 # first run under a condition measures it, and how long loading takes
+          if T.must(per_run[ci]).positive?
+            count = [1, ((round_budget - T.must(overhead[ci])) / T.must(per_run[ci])).to_i].max
+          end
+          count = [count, cap_per - T.must(runs[ci])].min
+          if count < 1
+            return if all_at(runs, cap_per)
+
+            next
+          end
+
+          round_start = now
+          rs = run(Options.new(
+            dir: t.dir, file: t.file, tests: [t.test], count: count,
+            condition: T.must(conditions[ci]), ruby: b.ruby, cancel: cancel,
+            timeout: [2 * share, 60.0].max # a hung test should not run forever
+          ))
+          # On cancel run raises Cancelled, dropping this round: the test killed
+          # mid-run may show as a failure it never had.
+          r = T.must(rs[0])
+          took = now - round_start
+          inside = r.seconds.positive? ? [r.seconds, took].min : took
+          per_run[ci] = [inside / count, 1e-6].max
+          overhead[ci] = took - inside
+          runs[ci] = T.must(runs[ci]) + count
+          total.add(r)
+
+          if total.status == "skipped"
+            return # it skips itself here, e.g. needs an env var; rerunning shows nothing
+          elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero?
+            return
+          elsif total.status == "flaky" && all_at(runs, [MIN_RUNS_PER_CONDITION, cap_per].min)
+            return # flaky, and every condition has had enough runs to compare
+          elsif all_at(runs, cap_per)
+            return
+          end
+        end
+      end
+
+      sig { params(runs: T::Array[Integer], n: Integer).returns(T::Boolean) }
+      def all_at(runs, n) = runs.all? { |r| r >= n }
+
+
+      # DriverOutput is what one driver process reported.
+      class DriverOutput < T::Struct
+        extend T::Sig
+
+        const :events, T::Array[T::Hash[String, T.untyped]]
+        const :ok, T::Boolean
+        const :status, String
+        const :message, String # stderr and load errors, for when it could not run
+
+        # why_missing explains why tests were not found, from the driver's notes.
+        sig { params(tests: T::Array[String]).returns(String) }
+        def why_missing(tests)
+          notes = events.select { |ev| ev["event"] == "missing" && tests.include?(ev["test"].to_s) && ev["why"] }
+          notes.map { |ev| "\n  #{ev["test"]}: #{ev["why"]}" }.join
+        end
+      end
+
+      sig { params(opts: Options, mode: String).returns(DriverOutput) }
+      def drive(opts, mode:)
+        fw = framework(opts.file)
+        events_file = Tempfile.new(["flakegate", ".jsonl"])
+        args = {
+          "mode" => mode, "file" => opts.file, "tests" => opts.tests, "count" => opts.count,
+          "scope" => opts.condition.scope.serialize, "seed" => Random.new_seed % 0xFFFF,
+        }
+        cmd = [*(opts.ruby || ruby_command(opts.dir)), T.must(DRIVERS[fw]), JSON.generate(args)]
+        stop_stress = opts.condition.stress && mode == "run" ? stress(cpus) : nil
+        begin
+          res = Shell.run(cmd, dir: opts.dir, env: { "FLAKEGATE_EVENTS" => T.must(events_file.path) },
+                               timeout: opts.timeout, cancel: opts.cancel)
+        ensure
+          stop_stress&.call
+        end
+        events = File.readlines(T.must(events_file.path)).filter_map do |line|
+          JSON.parse(line)
+        rescue JSON::ParserError
+          nil
+        end
+        events_file.close!
+        errors = events.select { |ev| ev["event"] == "error" }.map { |ev| ev["message"].to_s }
+        message = [*errors, res.stderr.strip.lines.last(20).join].reject(&:empty?).join("\n")
+        DriverOutput.new(events: events, ok: res.success, status: res.status, message: message)
+      end
+
+      # repro returns a command that replays the call that failed. With the
+      # whole file it is the framework's own command with the seed of the
+      # failed run, which replays the order; alone, it is flakegate itself.
+      # Timing flakes may still need a few tries.
+      sig { params(opts: Options, r: Result, seed: T.nilable(String)).returns(String) }
+      def repro(opts, r, seed)
+        cond = opts.condition
+        bundle = File.exist?(File.join(opts.dir, "Gemfile")) ? "bundle exec " : ""
+        parts = if cond.scope == Scope::WithFile
+                  if framework(opts.file) == :rspec
+                    ["#{bundle}rspec #{opts.file}", "--seed #{seed}"]
+                  else
+                    ["#{bundle}ruby -Itest #{opts.file}", "--seed #{seed}"]
+                  end
+                else
+                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress)]
+                end
+        parts.unshift("flakegate stress --") if cond.stress && cond.scope == Scope::WithFile
+        parts.join(" ")
+      end
+    end
+  end
+end

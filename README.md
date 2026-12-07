@@ -1,1 +1,173 @@
 # flakegate
+
+[![CI](https://github.com/rubylibco/flakegate/actions/workflows/ci.yml/badge.svg)](https://github.com/rubylibco/flakegate/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Catch flaky Ruby tests in the pull request that adds them, before they merge.
+
+A flaky test passes sometimes and fails sometimes on the same code. flakegate
+finds the RSpec and Minitest tests your change affects, runs them many times,
+and tells you which ones are flaky.
+
+It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegate).
+
+## How it works
+
+1. **Finds the affected tests.** It looks at what changed on your branch and
+   picks every test that uses that code, even through other methods, classes,
+   `let`s, hooks and shared examples. Tests your change doesn't touch are skipped.
+2. **Runs them many times** within a time budget (1 minute by default). It
+   loads each test file once and reruns the test inside the same process, so
+   fast tests get hundreds of runs even in a Rails app, and slow ones fewer.
+   It switches between the test alone, the test with the rest of its file in a
+   random order, and the test alone while every CPU is kept busy, because
+   leftover state and a busy machine bring out flaky tests much sooner.
+3. **Reports the result.** A test that never failed gets an honest bound, like
+   "fails <0.3% of runs". A flaky test gets its likely cause, its error
+   message and a command to reproduce it.
+
+## Install
+
+flakegate needs Ruby 3.3 or newer.
+
+```sh
+gem install flakegate
+```
+
+It does not need to be in your project's Gemfile: it runs your tests through
+your bundle (`bundle exec ruby`) by itself.
+
+## Use it
+
+From your branch, at the root of your project:
+
+```sh
+flakegate
+```
+
+```
+2 tests affected since main:
+  spec/orders_spec.rb:12  Orders checks out        uses changed Worker.timeout
+  test/cart_test.rb:20    CartTest#test_add_item   uses changed Cart#add
+
+spec/orders_spec.rb:12  Orders checks out       0/1000 failed  stable  fails <0.30% of runs (95% confidence)
+test/cart_test.rb:20    CartTest#test_add_item  14/180 failed  flaky   fails about 7.8% of runs
+
+CartTest#test_add_item flaky
+  likely cause: test order: fails only with the rest of its file (14/60) and never alone (0/60)
+  what to check: the result depends on which tests ran before it in the same process; look for globals, class-level state, caches, stubs or database rows one test leaves behind, and reset them in setup or teardown
+  by condition: alone 0/60 failed, file 14/60 failed, alone,stress 0/60 failed
+  first failure:
+    test/cart_test.rb:23: Expected 1, got 2.
+  reproduce: bundle exec ruby -Itest test/cart_test.rb --seed 4242
+```
+
+It exits with 0 if every test is stable, 1 if any test failed at least once,
+and 2 if it could not run. Test names are checked before any run, so a typo
+fails in seconds. If one test cannot be run, or you stop flakegate early, it
+still reports every result it has, and exits with 2.
+
+Common options:
+
+| Option | What it does |
+| --- | --- |
+| `-base main` | Branch to compare against |
+| `-budget 2m` | How long to spend running tests |
+| `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
+| `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
+| `-ruby "bin/rails runner"` | How to run Ruby in your project, if not `bundle exec ruby` |
+
+Run `flakegate -h` for all options.
+
+Name a test by its file and a line in it (`spec/orders_spec.rb:12`, as
+`rspec` takes it), by an RSpec id (`spec/orders_spec.rb[1:2]`), or by its
+Minitest name (`test/cart_test.rb:test_add_item` or
+`test/cart_test.rb:CartTest#test_add_item`).
+
+When a test fails only with the rest of its file, its reproduce command is
+your test framework's own, with the seed of the run that failed, which replays
+the same order. When it fails only while the CPUs are busy, the command starts
+with `flakegate stress --`, which runs any command while every CPU is kept busy.
+
+## Use it on pull requests
+
+Add this workflow to `.github/workflows/flakegate.yml`:
+
+```yaml
+name: flakegate
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  flakegate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler-cache: true
+      - uses: rubylibco/flakegate@v0.1.0
+```
+
+flakegate then comments on each pull request with the results and fails the
+check if a test is flaky. Set `fail-on-flaky: "false"` under `with:` to only
+report. If your tests need a database or other services, set them up in the
+job before the flakegate step, as you do for your test job.
+
+The comment looks like this:
+
+> ### Flake check: 1 of 2 tests failed at least once
+>
+> | Test | Location | Why picked | Failed runs | Result |
+> | --- | --- | --- | --- | --- |
+> | `CartTest#test_add_item` | `test/cart_test.rb:20` | uses changed Cart#add | 14/180 | **flaky: fails about 7.8% of runs**, likely test order |
+> | `Orders checks out` | `spec/orders_spec.rb:12` | uses changed Worker.timeout | 0/1000 | stable: fails <0.30% of runs (95% confidence) |
+>
+> Each flaky test also gets its error message and a command to reproduce it.
+
+## How it finds affected tests
+
+Ruby has no static types, so flakegate parses your code with
+[Prism](https://github.com/ruby/prism) and links a call to every method of
+that name, narrowed to the receiver's class when the receiver is a constant
+(`Order.build`). It errs toward picking more tests, never fewer, with one
+exception: code reached only by metaprogramming (`send` with a computed name,
+`define_method`, `method_missing`) is not followed. Files under `vendor`,
+`tmp`, `log`, `coverage`, `fixtures` and `testdata`, and files ignored by git,
+are skipped.
+
+## Based on research
+
+flakegate puts ideas from studies of flaky tests into one Ruby tool:
+
+- Likely causes follow the root causes found most often in
+  [An Empirical Analysis of Flaky Tests](https://huang.isis.vanderbilt.edu/cs8395/paper/flakytest.pdf)
+  (Luo et al., FSE 2014) and the failure vocabulary in
+  [What is the Vocabulary of Flaky Tests?](https://ar5iv.labs.arxiv.org/html/2103.12670)
+  (Pinto et al., MSR 2020).
+- Keeping the CPUs busy to expose timing bugs comes from
+  [Shake It! Detecting Flaky Tests Caused by Concurrency with Shaker](https://cin.ufpe.br/~damorim/publications/Silva_ETAL_ICSME20.pdf)
+  (Silva et al., ICSME 2020).
+- How many runs it takes to trust a pass is discussed in
+  [An Empirical Study of Flaky Tests in Python](https://arxiv.org/pdf/2101.09077)
+  (Gruber et al., ICST 2021).
+
+## Development
+
+```sh
+bundle install
+bundle exec rake    # Sorbet type check, then the tests
+```
+
+The code is typed with [Sorbet](https://sorbet.org): `lib/` is
+`# typed: strict`. See [PORTING.md](PORTING.md) for how this port follows the
+Go version.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
