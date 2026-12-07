@@ -37,3 +37,10 @@ class OrderTest < Minitest::Test
     assert_empty $orders, "expected 0 items" # rubocop:disable Style/GlobalVars
   end
 end
+
+# LoopTest's tests are made in a loop, all from one line.
+class LoopTest < Minitest::Test
+  %w[a b c].each do |k|
+    define_method("test_kind_#{k}") { assert k }
+  end
+end

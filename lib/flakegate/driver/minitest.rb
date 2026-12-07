@@ -5,7 +5,8 @@
 # Flakegate::Runner. It loads one test file once and runs the tests asked for
 # many times, writing one JSON event per run to $FLAKEGATE_EVENTS. It uses
 # only Ruby's standard library and Minitest, since the project's bundle may
-# not have flakegate's gems.
+# not have flakegate's gems, and it runs on the project's Ruby, so it keeps to
+# what Ruby 2.6 has.
 #
 # Tests are named by the line of their `def test_...` or `test "..." do`, by
 # method name ("test_total"), or by class and name ("OrderTest#test_total").
@@ -32,14 +33,15 @@ end
 defined = Minitest::Runnable.runnables.flat_map do |klass|
   next [] unless klass.respond_to?(:methods_matching)
 
-  klass.methods_matching(/\Atest_/).filter_map do |m|
+  klass.methods_matching(/\Atest_/).map do |m|
     path, line = klass.instance_method(m).source_location
     [klass, m, line] if path && File.expand_path(path) == file
-  end
+  end.compact
 end
-defined.sort_by! { |_, _, line| line }
+defined.sort_by! { |klass, m, line| [line, klass.name.to_s, m] }
 
-# resolve finds the one test a name stands for, or says why it cannot.
+# resolve finds the tests a name stands for, or says why it cannot. A line
+# names one test, or every test defined on it, as define_method in a loop does.
 resolve = lambda do |test|
   matches =
     if test.match?(/\A\d+\z/)
@@ -53,10 +55,14 @@ resolve = lambda do |test|
       name = test.start_with?("test_") ? test : "test_#{test.gsub(/\s+/, "_")}"
       defined.select { |_, m, _| m == name }
     end
-  case matches.size
-  when 1 then [matches.first, nil]
-  when 0 then [nil, "no test there"]
-  else [nil, "names #{matches.size} tests: #{matches.map { |k, m, _| "#{k.name}##{m}" }.join(", ")}"]
+  if matches.size > 1 && matches.map { |_, _, l| l }.uniq.size == 1
+    [matches, nil]
+  elsif matches.size == 1
+    [matches, nil]
+  elsif matches.empty?
+    [nil, "no test there"]
+  else
+    [nil, "names #{matches.size} tests: #{matches.map { |k, m, _| "#{k.name}##{m}" }.join(", ")}"]
   end
 end
 
@@ -64,9 +70,11 @@ wanted = Hash.new { |h, k| h[k] = [] } # "Class#method" => tests as given
 args.fetch("tests").each do |test|
   found, why = resolve.call(test)
   if found
-    klass, m, = found
-    wanted["#{klass.name}##{m}"] << test
-    events.emit("event" => "found", "test" => test, "name" => "#{klass.name}##{m}")
+    found.each { |klass, m, _| wanted["#{klass.name}##{m}"] << test }
+    klass, m, line = found.first
+    name = "#{klass.name}##{m}"
+    name += " and #{found.size - 1} more defined on line #{line}" if found.size > 1
+    events.emit("event" => "found", "test" => test, "name" => name)
   else
     events.emit("event" => "missing", "test" => test, "why" => why)
   end
@@ -97,7 +105,7 @@ seed = args.fetch("seed").to_i
 started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 args.fetch("count").times do |i|
   run_seed = (seed + i) % 0xFFFF
-  Minitest.seed = run_seed
+  Minitest.seed = run_seed if Minitest.respond_to?(:seed=) # older Minitest has no seed to set
   srand run_seed
   if args["scope"] == "file"
     # The order `ruby FILE --seed SEED` runs the file's tests in, as Minitest.run_all_suites picks it.

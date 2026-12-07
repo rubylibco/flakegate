@@ -6,7 +6,8 @@
 # the app load once) and reruns the examples asked for many times, reloading
 # the spec file for each run as RSpec.clear_examples allows, and writes one
 # JSON event per run to $FLAKEGATE_EVENTS. It uses only Ruby's standard
-# library and RSpec, since the project's bundle may not have flakegate's gems.
+# library and RSpec, since the project's bundle may not have flakegate's gems,
+# and it runs on the project's Ruby, so it keeps to what Ruby 2.6 has.
 #
 # Examples are named by a line in them, as `rspec FILE:LINE` takes it, or by
 # an RSpec id such as "[1:2]".
@@ -25,11 +26,21 @@ require "rspec/core"
 class FlakegateCollector
   attr_reader :finished
 
-  def initialize = @finished = []
+  def initialize
+    @finished = []
+  end
 
-  def example_passed(n) = @finished << [n.example, :pass]
-  def example_failed(n) = @finished << [n.example, :fail]
-  def example_pending(n) = @finished << [n.example, :skip]
+  def example_passed(n)
+    @finished << [n.example, :pass]
+  end
+
+  def example_failed(n)
+    @finished << [n.example, :fail]
+  end
+
+  def example_pending(n)
+    @finished << [n.example, :skip]
+  end
 end
 
 NULL_OUT = File.open(File::NULL, "w")
@@ -58,16 +69,19 @@ run_rspec = lambda do |argv, events|
   collector.finished
 end
 
-# Find the one example each test names.
+# Find the examples each test names: one, or every example declared on the
+# line, as `it` in a loop declares them.
 wanted = Hash.new { |h, k| h[k] = [] } # example id => tests as given
 args.fetch("tests").each do |test|
   where = test.start_with?("[") ? "#{file}#{test}" : "#{file}:#{test}"
   found = run_rspec.call([where, "--dry-run"], events).map(&:first).uniq(&:id)
-  case found.size
-  when 1
-    wanted[found.first.id] << test
-    events.emit("event" => "found", "test" => test, "name" => found.first.full_description)
-  when 0
+  lines = found.map { |e| e.metadata[:line_number] }.uniq
+  if found.size == 1 || (found.size > 1 && lines.size == 1)
+    found.each { |e| wanted[e.id] << test }
+    name = found.first.full_description
+    name += " and #{found.size - 1} more on line #{lines.first}" if found.size > 1
+    events.emit("event" => "found", "test" => test, "name" => name)
+  elsif found.empty?
     events.emit("event" => "missing", "test" => test, "why" => "no example there")
   else
     why = "names #{found.size} examples; give the line of one: #{found.first(5).map(&:location).join(", ")}"

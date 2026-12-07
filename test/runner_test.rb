@@ -60,6 +60,19 @@ class RunnerTest < Minitest::Test
     end
   end
 
+  # A line that makes several tests in a loop names them all; a line that
+  # spans tests on different lines, like a describe, names none.
+  def test_run_line_with_tests_made_in_a_loop
+    [[FLAKY, "44", "LoopTest#test_kind_a and 2 more defined on line 44"],
+     [FLAKY_SPEC, "36", "Loop handles a and 2 more on line 36"]].each do |file, line, name|
+      r, = Runner.run(run_opts(file: file, tests: [line], count: 4))
+      r = T.must(r)
+      assert_equal [name, 12, "stable"], [r.name, r.runs, r.status], file
+    end
+    err = assert_raises(Runner::Error) { Runner.run(run_opts(file: FLAKY_SPEC, tests: ["5"], count: 1)) }
+    assert_match(/names \d+ examples/, err.message)
+  end
+
   def test_split_location
     assert_equal ["spec/a_spec.rb", "12"], Runner.split_location("spec/a_spec.rb:12")
     assert_equal ["test/a_test.rb", "A::BTest#test_x"], Runner.split_location("test/a_test.rb:A::BTest#test_x")

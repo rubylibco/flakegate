@@ -57,6 +57,8 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
 - **Budgeting.** Starting Ruby and loading the app costs far more than starting
   a cached Go test binary, so `run_for` measures that cost separately from the
   time per run (the drivers report their in-process time) and sizes rounds by both.
+- **Drivers run on the project's Ruby,** which may be older than flakegate's
+  3.3, so they keep to Ruby 2.6 syntax and methods; CI checks them on 2.7.
 - **Test names.** A test is `FILE:LINE`, `FILE:name` or an RSpec id, since Ruby
   tests are not named by package. `-pkg` became `-file`. `Result` keeps both the
   test as given (`test`) and the framework's name (`name`).
@@ -67,7 +69,10 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   references by name with Prism (see the README), adds implicit uses (an RSpec
   example uses its groups' hooks; a Minitest test its class chain's `setup`),
   and treats the innermost declaration around a changed line as changed.
-  Go's interface-implementation pass is covered by name matching.
+  Go's interface-implementation pass is covered by name matching. Ruby-only
+  additions: macros (`attr_*`, `delegate`, `scope`, associations, ...) declare
+  the methods they define, and top-level code in helper and test files is a
+  declaration every affected test uses (Go has no code outside declarations).
 - **Extra flags:** `-condition` (the condition for `-count`) and `-ruby` (how to
   run Ruby in the project).
 - **The action** installs flakegate by building this gem and `gem install`ing

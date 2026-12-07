@@ -29,3 +29,10 @@ RSpec.describe "Flaky" do
     end
   end
 end
+
+# Examples made in a loop, all from one line.
+RSpec.describe "Loop" do
+  %w[a b c].each do |k|
+    it("handles #{k}") { raise "no #{k}" unless k }
+  end
+end
