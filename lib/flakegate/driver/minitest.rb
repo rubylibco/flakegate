@@ -93,19 +93,37 @@ class FlakegateMinitestAdapter
   end
 end
 
-args = Flakegate::Driver.args
-events = Flakegate::Driver::Events.new
-%w[lib test].each { |d| $LOAD_PATH.unshift(File.expand_path(d)) }
+# FlakegateMinitest starts the driver, by itself or from driver/preload.rb.
+module FlakegateMinitest
+  # boot loads Minitest, without running every test at exit as minitest/autorun would.
+  def self.boot
+    %w[lib test].each { |d| $LOAD_PATH.unshift(File.expand_path(d)) }
+    require "minitest"
+    Minitest.class_variable_set(:@@installed_at_exit, true)
+  end
 
-require "minitest"
-# Loading the file with minitest/autorun would run every test at exit; this driver runs them instead.
-Minitest.class_variable_set(:@@installed_at_exit, true)
+  # preload boots and loads the project's test helper, which test files
+  # require and which usually loads the app, so a process forked from this
+  # one starts with them loaded.
+  def self.preload
+    boot
+    require "test_helper" if File.exist?("test/test_helper.rb")
+  end
 
-begin
-  load File.expand_path(args.fetch("file"))
-rescue Exception => e # rubocop:disable Lint/RescueException
-  events.error("loading #{args["file"]}: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}")
-  exit 3
+  # start loads file and serves commands for it until stdin closes.
+  def self.start(file, scope, events)
+    begin
+      load File.expand_path(file)
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      events.error("loading #{file}: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}")
+      exit 3
+    end
+    Flakegate::Driver.serve(FlakegateMinitestAdapter.new(file, scope), events)
+  end
 end
 
-Flakegate::Driver.serve(FlakegateMinitestAdapter.new(args.fetch("file"), args.fetch("scope")), events)
+unless defined?(Flakegate::Driver::PRELOAD)
+  args = Flakegate::Driver.args
+  FlakegateMinitest.boot
+  FlakegateMinitest.start(args.fetch("file"), args.fetch("scope"), Flakegate::Driver::Events.new)
+end

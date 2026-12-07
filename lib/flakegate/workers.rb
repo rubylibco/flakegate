@@ -1,8 +1,11 @@
 # typed: strict
 # frozen_string_literal: true
 
+require "fileutils"
 require "json"
+require "socket"
 require "tempfile"
+require "tmpdir"
 
 module Flakegate
   module Runner
@@ -18,19 +21,49 @@ module Flakegate
         const :status, String # how the process ended, when it did, e.g. "exit status 3"
       end
 
-      sig { params(cmd: T::Array[String], dir: String).void }
-      def initialize(cmd, dir)
-        @events_file = T.let(Tempfile.new(["flakegate", ".jsonl"]), Tempfile)
-        @err_file = T.let(Tempfile.new("flakegate-err"), Tempfile)
-        reader, @input = IO.pipe
-        @input = T.let(@input, IO)
-        @pid = T.let(
-          T.unsafe(Process).spawn({ "FLAKEGATE_EVENTS" => @events_file.path }, *cmd, chdir: dir,
-                                  in: reader, out: File::NULL, err: T.must(@err_file.path), pgroup: true),
-          Integer
-        )
+      # spawn starts a driver as a new process running cmd in dir.
+      sig { params(cmd: T::Array[String], dir: String).returns(Worker) }
+      def self.spawn(cmd, dir)
+        files = Files.new
+        reader, input = IO.pipe
+        pid = T.unsafe(Process).spawn({ "FLAKEGATE_EVENTS" => files.events }, *cmd, chdir: dir,
+                                      in: reader, out: File::NULL, err: files.stderr, pgroup: true)
         reader.close
-        @events = T.let(File.open(T.must(@events_file.path)), File)
+        new(pid, input, files, forked: false)
+      end
+
+      # Files are where a worker's events, stderr and, when forked, exit status go.
+      class Files
+        extend T::Sig
+
+        sig { returns(String) }
+        attr_reader :dir
+
+        sig { void }
+        def initialize
+          @dir = T.let(Dir.mktmpdir("flakegate-worker-"), String)
+          File.write(events, "")
+        end
+
+        sig { returns(String) }
+        def events = File.join(dir, "events.jsonl")
+
+        sig { returns(String) }
+        def stderr = File.join(dir, "stderr")
+
+        sig { returns(String) }
+        def status = File.join(dir, "status")
+      end
+
+      # forked is whether the preloader forked the process: then it is not
+      # this process's child, and the preloader writes how it ended to files.status.
+      sig { params(pid: Integer, input: IO, files: Files, forked: T::Boolean).void }
+      def initialize(pid, input, files, forked:)
+        @pid = pid
+        @input = input
+        @files = files
+        @forked = forked
+        @events = T.let(File.open(files.events), File)
         @buf = T.let(+"", String)
         @status = T.let(nil, T.nilable(String)) # how it ended, once it has
       end
@@ -80,7 +113,7 @@ module Flakegate
       sig { params(events: T::Array[T::Hash[String, T.untyped]]).returns(String) }
       def message(events)
         errors = events.select { |ev| ev["event"] == "error" }.map { |ev| ev["message"].to_s }
-        stderr = File.read(T.must(@err_file.path)).strip.lines.last(20).join
+        stderr = File.exist?(@files.stderr) ? File.read(@files.stderr).strip.lines.last(20).join : ""
         [*errors, stderr].reject(&:empty?).join("\n")
       end
 
@@ -97,8 +130,7 @@ module Flakegate
           stop if alive?
         end
         @events.close
-        @events_file.close!
-        @err_file.close!
+        FileUtils.rm_rf(@files.dir)
       end
 
       private
@@ -122,6 +154,7 @@ module Flakegate
       sig { params(wait: T::Boolean).returns(T::Boolean) }
       def reap(wait: false)
         return true unless alive?
+        return reap_forked(wait) if @forked
 
         _, st = Process.wait2(@pid, wait ? 0 : Process::WNOHANG)
         return false unless st
@@ -133,17 +166,147 @@ module Flakegate
         true
       end
 
+      # reap_forked reads how a forked process ended, which its preloader
+      # writes once it has. Waiting, it gives up after a second: a preloader
+      # that died writes nothing.
+      sig { params(wait: T::Boolean).returns(T::Boolean) }
+      def reap_forked(wait)
+        (wait ? 50 : 1).times do |i|
+          sleep 0.02 if i.positive?
+          if File.exist?(@files.status)
+            @status = File.read(@files.status)
+            return true
+          end
+        end
+        return false unless wait
+
+        @status = "exited"
+        true
+      end
+
       # stop ends the process group, giving it a moment to exit cleanly.
       sig { void }
       def stop
-        Process.kill("TERM", -@pid) rescue nil # rubocop:disable Style/RescueModifier
+        signal("TERM")
         20.times do
           return if reap
 
           sleep 0.05
         end
-        Process.kill("KILL", -@pid) rescue nil # rubocop:disable Style/RescueModifier
+        signal("KILL")
         reap(wait: true)
+      end
+
+      # signal sends sig to the process's group, and to the process in case it
+      # has not made its group yet.
+      sig { params(sig: String).void }
+      def signal(sig)
+        [-@pid, @pid].each do |pid|
+          Process.kill(sig, pid)
+        rescue SystemCallError
+          next
+        end
+      end
+    end
+
+    # Preloader is a process that has loaded a project's test helpers, and
+    # usually its app, once, and forks a worker from that for each test
+    # file: see driver/preload.rb. A forked worker starts in milliseconds,
+    # where a new process would load everything again.
+    class Preloader
+      extend T::Sig
+
+      # BOOT_TIMEOUT is how long loading may take, in seconds.
+      BOOT_TIMEOUT = 600.0
+
+      # failed says why the preloader could not start; nil if it did.
+      sig { returns(T.nilable(String)) }
+      attr_reader :failed
+
+      sig { params(cmd: T::Array[String], dir: String, cancel: T.nilable(Cancel)).void }
+      def initialize(cmd, dir, cancel)
+        ours, theirs = UNIXSocket.pair
+        @sock = T.let(ours, UNIXSocket)
+        @err = T.let(Tempfile.new("flakegate-preload"), Tempfile)
+        # macOS stops a forked process that uses some system libraries unless told not to, as Spring does.
+        env = { "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" => "YES" }
+        @pid = T.let(T.unsafe(Process).spawn(env, *cmd, chdir: dir, in: File::NULL, out: File::NULL,
+                                                        err: T.must(@err.path), 3 => theirs, pgroup: true), Integer)
+        theirs.close
+        @failed = T.let(nil, T.nilable(String))
+        line = read_line(BOOT_TIMEOUT, cancel)
+        if line != "ready"
+          stderr = File.read(T.must(@err.path)).strip.lines.last(5).join
+          @failed = [line&.delete_prefix("error ") || "exited while loading", stderr].reject(&:empty?).join("\n")
+          close
+        end
+      end
+
+      # fork returns a worker forked for file under scope, or nil if the
+      # preloader is gone.
+      sig { params(file: String, scope: Scope).returns(T.nilable(Worker)) }
+      def fork(file, scope)
+        return nil if @failed
+
+        files = Worker::Files.new
+        reader, input = IO.pipe
+        begin
+          @sock.send_io(reader)
+          @sock.puts(JSON.generate("file" => file, "scope" => scope.serialize, "events" => files.events,
+                                   "stderr" => files.stderr, "status" => files.status))
+        rescue IOError, SystemCallError
+          @failed = "the preloader exited"
+        ensure
+          reader.close
+        end
+        pid = @failed ? nil : read_line(30.0, nil)&.to_i
+        unless pid&.positive?
+          @failed ||= "the preloader did not fork"
+          input.close
+          FileUtils.rm_rf(files.dir)
+          return nil
+        end
+        Worker.new(pid, input, files, forked: true)
+      end
+
+      # close ends the preloader. Workers it forked go on until they are closed.
+      sig { void }
+      def close
+        return if @sock.closed?
+
+        @sock.close
+        exited = 25.times.any? do
+          next true if Process.wait(@pid, Process::WNOHANG)
+
+          sleep 0.02
+          false
+        rescue Errno::ECHILD # already reaped
+          true
+        end
+        unless exited
+          Process.kill("KILL", -@pid) rescue nil # rubocop:disable Style/RescueModifier
+          Process.wait(@pid) rescue nil # rubocop:disable Style/RescueModifier
+        end
+        @err.close!
+      end
+
+      private
+
+      # read_line reads a line from the preloader, or returns nil if it closed
+      # the socket or timeout seconds passed. Cancel stops it and raises Cancelled.
+      sig { params(timeout: Float, cancel: T.nilable(Cancel)).returns(T.nilable(String)) }
+      def read_line(timeout, cancel)
+        deadline = Runner.now + timeout
+        while Runner.now < deadline
+          if cancel&.reason
+            close
+            cancel.check!
+          end
+          next unless IO.select([@sock], nil, nil, 0.1)
+
+          return @sock.gets&.chomp
+        end
+        nil
       end
     end
 
@@ -151,6 +314,11 @@ module Flakegate
     # nothing to start Ruby, Bundler and the app: only the first call for a test
     # does. A test rerun in many short rounds, under several conditions, would
     # otherwise pay that every round, and booting an app can take seconds.
+    #
+    # With preload, the first call for a test does not pay it either: workers
+    # are forked from a Preloader that loaded the test helpers once per
+    # project. Without fork, or if the helpers do not load in the preloader,
+    # each worker is a new process.
     #
     # A worker that runs a test alone serves that test only, so no other test
     # leaves state in its process; one that runs a whole file serves every
@@ -161,27 +329,39 @@ module Flakegate
       extend T::Sig
 
       Key = T.type_alias { [String, String, String, T::Array[String], T.nilable(T::Array[String])] }
+      PreloadKey = T.type_alias { [String, Symbol, T.nilable(T::Array[String])] }
 
       sig { returns(Integer) }
-      attr_reader :started # processes started, for tests
+      attr_reader :started # processes started or forked, for tests
 
-      sig { void }
-      def initialize
+      sig { returns(T::Array[String]) }
+      attr_reader :preload_failures # why preloading did not work, once per project and framework
+
+      sig { params(preload: T::Boolean).void }
+      def initialize(preload: true)
+        @preload = T.let(preload && Process.respond_to?(:fork), T::Boolean)
         @by_key = T.let({}, T::Hash[Key, Worker])
+        @preloaders = T.let({}, T::Hash[PreloadKey, Preloader])
         @started = T.let(0, Integer)
+        @preload_failures = T.let([], T::Array[String])
       end
 
       # get returns the worker for tests in file under scope, starting it if
       # there is none or the last one died.
-      sig { params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String])).returns(Worker) }
-      def get(dir, file, scope, tests, ruby)
+      sig do
+        params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String]),
+               cancel: T.nilable(Cancel)).returns(Worker)
+      end
+      def get(dir, file, scope, tests, ruby, cancel: nil)
         key = [dir, file, scope.serialize, scope == Scope::Alone ? tests.sort : [], ruby]
         w = @by_key[key]
         return w if w&.alive?
 
         w&.close
-        args = JSON.generate("file" => file, "scope" => scope.serialize)
-        w = Worker.new([*(ruby || Runner.ruby_command(dir)), T.must(DRIVERS[Runner.framework(file)]), args], dir)
+        ruby_cmd = ruby || Runner.ruby_command(dir)
+        fw = Runner.framework(file)
+        w = preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(file, scope)
+        w ||= Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => file, "scope" => scope.serialize)], dir)
         @started += 1
         @by_key[key] = w
       end
@@ -198,12 +378,36 @@ module Flakegate
         end
       end
 
-      # close ends every worker.
+      # close ends every worker and preloader.
       sig { void }
       def close
         @by_key.each_value(&:close)
         @by_key.clear
+        @preloaders.each_value(&:close)
+        @preloaders.clear
+      end
+
+      private
+
+      # preloader returns the preloader for fw's tests in dir, starting it on
+      # first use, or nil if preloading is off or did not work there.
+      sig do
+        params(dir: String, fw: Symbol, cmd: T::Array[String], ruby: T.nilable(T::Array[String]),
+               cancel: T.nilable(Cancel)).returns(T.nilable(Preloader))
+      end
+      def preloader(dir, fw, cmd, ruby, cancel)
+        return nil unless @preload
+
+        key = [dir, fw, ruby]
+        p = @preloaders[key] ||= Preloader.new([*cmd, PRELOAD_DRIVER, JSON.generate("framework" => fw.to_s)], dir, cancel)
+        if (why = p.failed)
+          @preload_failures << "#{fw} in #{dir}: #{why}" unless @preload_failures.any? { |f| f.start_with?("#{fw} in #{dir}:") }
+          return nil
+        end
+        p
       end
     end
+
+    PRELOAD_DRIVER = T.let(File.expand_path("driver/preload.rb", __dir__), String)
   end
 end

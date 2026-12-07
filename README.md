@@ -92,9 +92,11 @@ is stuck and where the test started it. Leaks don't change the exit code. A
 test is checked for them when it runs alone, so another test's threads are
 not blamed on it.
 
-flakegate keeps each test's process running between rounds of runs, so your
-app boots once per test (and once per file for the runs with the rest of the
-file), not once per round.
+flakegate loads your test helpers (`spec_helper`, `rails_helper` or
+`test_helper`), and with them usually your app, once, then forks each test's
+process from that, and keeps it for every round of runs. So your app boots
+once per check, not once per test or round. If your app does not survive
+`fork`, pass `-preload=false`: each test then gets a process of its own.
 
 When a test fails only with the rest of its file, its reproduce command is
 your test framework's own, with the seed of the run that failed, which replays

@@ -172,6 +172,37 @@ class RunnerTest < Minitest::Test
     workers&.close
   end
 
+  # Preloaded, workers are forked from one process that loaded the helpers,
+  # and run as a new process would.
+  def test_preloaded_workers
+    workers = Runner::Workers.new(preload: true)
+    r, = Runner.run(Runner::Options.new(dir: ROOT, file: FLAKY, tests: ["test_stable"], count: 3, workers: workers))
+    s, = Runner.run(Runner::Options.new(dir: ROOT, file: FLAKY_SPEC, tests: ["12"], count: 3, workers: workers))
+    assert_equal [3, 3, []], [T.must(r).runs, T.must(s).runs, workers.preload_failures]
+    w = workers.get(ROOT, FLAKY, Runner::Scope::Alone, ["test_stable"], nil)
+    w.close # a forked worker that ends is started again
+    r, = Runner.run(Runner::Options.new(dir: ROOT, file: FLAKY, tests: ["test_stable"], count: 2, workers: workers))
+    assert_equal 2, T.must(r).runs
+    err = assert_raises(Runner::Error) do # a file that does not load still says why
+      Runner.run(Runner::Options.new(dir: ROOT, file: CRASH, tests: ["test_crash"], count: 1, workers: workers))
+    end
+    assert_match "exit status 3", err.message
+  ensure
+    workers&.close
+  end
+
+  # If the helpers do not load in a preloader, workers start as new processes.
+  def test_preload_falls_back
+    workers = Runner::Workers.new(preload: true)
+    assert_raises(Runner::Error) do
+      Runner.run(Runner::Options.new(dir: ROOT, file: FLAKY, tests: ["test_stable"], count: 2, workers: workers,
+                                     ruby: [RbConfig.ruby, "-e", "exit 3", "--"]))
+    end
+    assert_equal 1, workers.preload_failures.size
+  ensure
+    workers&.close
+  end
+
   # A worker that dies is started again for the next call.
   def test_worker_restarts_after_it_dies
     workers = Runner::Workers.new
