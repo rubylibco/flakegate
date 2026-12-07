@@ -9,6 +9,7 @@ class RunnerTest < Minitest::Test
   FLAKY = "#{FIXTURES}/flaky/flaky_test.rb".freeze
   FLAKY_SPEC = "#{FIXTURES}/flaky/flaky_spec.rb".freeze
   CRASH = "#{FIXTURES}/crash/crash_test.rb".freeze
+  LEAKY = "#{FIXTURES}/leaky/leaky_test.rb".freeze
 
   def run_opts(file:, tests:, count:, condition: Runner::Condition.new)
     Runner::Options.new(dir: ROOT, file: file, tests: tests, count: count, condition: condition)
@@ -73,6 +74,27 @@ class RunnerTest < Minitest::Test
     assert_match(/names \d+ examples/, err.message)
   end
 
+  # A thread left running is reported with where it waits and who started
+  # it; one that is still finishing, or that the test waits for, is not.
+  def test_run_reports_leaked_threads
+    want = { "test_leaks" => 5, "test_finishes_late" => 0, "test_clean" => 0 }
+    want.each do |test, leaked|
+      r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: LEAKY, tests: [test], count: 5, leaks: true)).first)
+      assert_equal [leaked, "stable"], [r.leaked, r.status], test
+      next if leaked.zero?
+
+      assert_equal 5, r.leak_runs
+      leak = r.leak.join("\n")
+      assert_match "is waiting", leak
+      assert_match(/started by:\n.*leaky_test.rb:18:in .*start_worker/, leak)
+    end
+    # Without leaks: true, or run with its file, it is not checked.
+    off = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: LEAKY, tests: ["test_leaks"], count: 2)).first)
+    file = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: LEAKY, tests: ["test_leaks"], count: 2, leaks: true,
+                                                 condition: Runner::Condition.new(scope: Runner::Scope::WithFile))).first)
+    assert_equal [0, 0], [off.leaked, file.leaked]
+  end
+
   def test_split_location
     assert_equal ["spec/a_spec.rb", "12"], Runner.split_location("spec/a_spec.rb:12")
     assert_equal ["test/a_test.rb", "A::BTest#test_x"], Runner.split_location("test/a_test.rb:A::BTest#test_x")
@@ -109,10 +131,11 @@ class RunnerTest < Minitest::Test
     budget = 6.0
     conds = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
     start = Runner.now
+    workers = Runner::Workers.new # as the command does, so a slow machine still gets many runs
     results, stopped = Runner.run_budget(
       [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_foo"),
        Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable")],
-      Runner::Budget.new(total: budget, max_runs: 500, conditions: conds)
+      Runner::Budget.new(total: budget, max_runs: 500, conditions: conds, workers: workers)
     )
     assert_nil stopped
     assert_operator Runner.now - start, :<, 2 * budget
@@ -128,6 +151,38 @@ class RunnerTest < Minitest::Test
     assert_includes 1..500, stable.runs
     assert_empty stable.repro
     assert_nil stable.first_failure
+  ensure
+    workers&.close
+  end
+
+  # Workers keep each test process for later rounds: one per test alone, and
+  # one for the whole file, which also lists the tests.
+  def test_run_budget_reuses_processes
+    workers = Runner::Workers.new
+    conds = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
+    results, = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "OrderTest#test_reads_empty")],
+      Runner::Budget.new(total: 4.0, max_runs: 200, conditions: conds, workers: workers)
+    )
+    stable = T.must(results[0])
+    assert_equal ["stable", conds], [stable.status, stable.tallies.map(&:condition)]
+    assert_equal 3, workers.started
+  ensure
+    workers&.close
+  end
+
+  # A worker that dies is started again for the next call.
+  def test_worker_restarts_after_it_dies
+    workers = Runner::Workers.new
+    opts = Runner::Options.new(dir: ROOT, file: FLAKY, tests: ["test_stable"], count: 2, workers: workers)
+    Runner.run(opts)
+    w = workers.get(ROOT, FLAKY, Runner::Scope::Alone, ["test_stable"], nil)
+    w.close
+    r, = Runner.run(opts)
+    assert_equal [2, 2], [T.must(r).runs, workers.started]
+  ensure
+    workers&.close
   end
 
   # A skipping test gets one run, not its share of the budget, and does not

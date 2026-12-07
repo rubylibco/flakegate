@@ -47,6 +47,11 @@ module Flakegate
         text = Array(r.first_failure).join("\n")
         with_file_only, alone_only, worse_under_stress = compare(r.tallies)
         cond = [with_file_only, alone_only, worse_under_stress].compact # what the run conditions show
+        leaked = nil
+        if r.leaked.positive?
+          leaked = "it leaves threads running after it ends (#{r.leaked} after #{r.leak_runs} runs)"
+          cond << leaked
+        end
 
         if (m = NETWORK_WORDS.match(text))
           Diagnosis.new(
@@ -71,6 +76,12 @@ module Flakegate
           Diagnosis.new(
             cause: "timing",
             advice: "the test is sensitive to how fast the machine is; look for sleeps, timers, threads and fixed deadlines",
+            evidence: cond
+          )
+        elsif leaked
+          Diagnosis.new(
+            cause: "leaked thread",
+            advice: "a thread from this run or an earlier one is still running and can interfere; stop every thread the test starts before it returns",
             evidence: cond
           )
         elsif (m = ORDER_WORDS.match(text))

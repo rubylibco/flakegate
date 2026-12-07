@@ -4,7 +4,7 @@ This is a port of [golibco/flakegate](https://github.com/golibco/flakegate).
 It follows the Go code file for file and function for function, so a change
 to the Go version can be carried over by reading its diff.
 
-**Ported up to Go commit:** `1bd15b8` (README: point examples at v0.2.0)
+**Ported up to Go commit:** `38c9f4e` (Merge pull request #20 from golibco/rerun-subtests)
 
 ## Syncing a Go change
 
@@ -26,6 +26,8 @@ it applies at all, and note the decision here.
 | `report.go` | `lib/flakegate/report.rb` (`MdReport`, `MD_MARKER`, `sorted_bad`, `cell`) |
 | `internal/changes/changes.go` | `lib/flakegate/changes.rb` (`find`, `parse_diff`, `Graph`, `affected_tests`) |
 | `internal/runner/runner.go` | `lib/flakegate/runner.rb` (`Condition`, `Tally`, `Result`, `Options`, `run`, `missing`, `stress`, `repro`, `Target`, `Budget`, `run_budget`, `check_targets`, `run_for`, `all_at`) |
+| `internal/runner/binary.go` | `lib/flakegate/workers.rb` (`Workers`, `Worker`): see "Reusing test processes" |
+| `internal/runner/leak.go` | `lib/flakegate/driver/serve.rb` (`report_leaks`, `thread_stack`, `ThreadOrigin`), `Runner.run` (the `leaks` event): see "Leaks" |
 | `internal/diagnose/diagnose.go` | `lib/flakegate/diagnose.rb` (`explain`, `compare`, `worse`, `binom_cdf`) |
 | `flag` package | `lib/flakegate/flags.rb` (same flag syntax and usage output) |
 | `context`, `os/exec` | `lib/flakegate/shell.rb` (`Cancel`, `Shell.run`) |
@@ -49,11 +51,32 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
 - **No race detector.** Go's `-race` flag, `Result.Race` and the "data race"
   cause have no Ruby equivalent and are left out.
 - **Rerunning tests.** `go test -count=N` has no Ruby equivalent, and a process
-  per run would spend the budget booting the app. `Runner.run` starts one
-  process per call running a driver (`lib/flakegate/driver/`), which loads the
-  test file once and reruns tests in-process, writing JSON events. The drivers
-  run inside the project's bundle, so they use only the standard library and
-  the test framework, and are `# typed: true` with no `sig`s.
+  per run would spend the budget booting the app. A driver
+  (`lib/flakegate/driver/`) loads the test file once and serves commands on
+  stdin (`list`, `run`), rerunning tests in-process and writing JSON events.
+  The drivers run inside the project's bundle, so they use only the standard
+  library and the test framework, and are `# typed: true` with no `sig`s.
+- **Reusing test processes.** Go's `Binaries` builds each test binary once and
+  reruns it. Ruby's counterpart, `Workers`, keeps each driver process running
+  between rounds: one per test run alone (ended when that test's turn is over)
+  and one per file run whole (which also lists the file's tests). Without
+  `Workers` in `Options`, a call starts and ends its own process.
+- **Leaks.** Go reports goroutines a test leaves running, through a `TestMain`
+  it adds with `-overlay`. Ruby reports threads instead: the driver notes the
+  threads before a `run` command and, after it, the new ones still running
+  once they have had about a second to finish. `Thread#initialize` is wrapped
+  to note where each thread was started, as Go's `tracebackancestors` shows its
+  creators. Leaks are checked only for one test run alone, so they are never
+  attributed by stack as Go's `leaksOf` does, and nothing stops a file being
+  checked, so there is no `LeakSkip`/`leakSkips`. `Result#leak` is
+  "thread is waiting, at: ... started by: ..." where Go has a goroutine stack,
+  and threads Ruby and common gems start once and keep (the `Timeout` thread)
+  are ignored as Go ignores the runtime's. Waiting for threads to finish costs
+  up to a second a round, so `run_for` stops checking a test once it has seen
+  it leak.
+- **Subtests.** Go's `Test/Sub` (`target`, `hasSubtest`, `runEach`, the
+  per-level `RunPattern`) is already covered: a line in a nested RSpec group or
+  an RSpec id names the one example, so nothing was ported.
 - **Budgeting.** Starting Ruby and loading the app costs far more than starting
   a cached Go test binary, so `run_for` measures that cost separately from the
   time per run (the drivers report their in-process time) and sizes rounds by both.

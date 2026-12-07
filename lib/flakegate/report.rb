@@ -33,6 +33,12 @@ module Flakegate
       notes = []
       notes << "#{errored} could not be run" if errored.positive?
       notes << "#{skipped} skipped" if skipped.positive?
+      leaking = results.count { |r| r.leaked.positive? }
+      if leaking == 1
+        notes << "1 leaves threads running"
+      elsif leaking > 1
+        notes << "#{leaking} leave threads running"
+      end
       note = notes.empty? ? "" : " (#{notes.join(", ")})"
       b << if bad.positive?
              "### Flake check: #{bad} of #{Format.plural(results.size, "test")} failed at least once#{note}\n\n"
@@ -63,9 +69,10 @@ module Flakegate
       end
 
       results.each do |r|
-        next if r.fails.zero? && r.err.empty?
+        next unless needs_details(r)
 
-        b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: details and reproduce command</summary>\n\n"
+        what = r.repro.empty? ? "details" : "details and reproduce command"
+        b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: #{what}</summary>\n\n"
         b << "Could not finish running it:\n\n```text\n#{r.err.strip}\n```\n\n" unless r.err.empty?
         d = Diagnose.explain(r)
         if d
@@ -82,6 +89,12 @@ module Flakegate
           Array(r.first_failure).each { |l| b << "#{l.strip}\n" }
           b << "```\n\n"
         end
+        if r.leaked.positive?
+          b << "**Leaves threads running:** #{Format.leak_summary(r)}. To fix it, #{Format::LEAK_ADVICE}.\n\n"
+          b << "First thread left running:\n\n```text\n"
+          r.leak.each { |l| b << "#{l.rstrip}\n" }
+          b << "```\n\n"
+        end
         b << "Reproduce:\n\n```sh\n#{r.repro}\n```\n\n" unless r.repro.empty?
         b << "</details>\n"
       end
@@ -95,10 +108,15 @@ module Flakegate
 
     private
 
-    # sorted_bad lists failing, flaky and errored tests first, keeping the order within each group.
+    # needs_details reports whether a test gets a details section: it failed,
+    # errored or left threads running.
+    sig { params(r: Runner::Result).returns(T::Boolean) }
+    def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive?
+
+    # sorted_bad lists failing, flaky, errored and leaking tests first, keeping the order within each group.
     sig { params(rs: T::Array[Runner::Result]).returns(T::Array[Runner::Result]) }
     def sorted_bad(rs)
-      bad, good = rs.partition { |r| r.fails.positive? || !r.err.empty? }
+      bad, good = rs.partition { |r| needs_details(r) }
       bad + good
     end
 
@@ -112,12 +130,31 @@ module Flakegate
 
   # Format holds the wording shared by the terminal and Markdown reports.
   module Format
+    # LEAK_ADVICE says how to stop a test leaving threads running.
+    LEAK_ADVICE = "stop every thread the test starts before it returns: join it, or signal it to stop through a Queue or a flag"
+
     class << self
       extend T::Sig
 
-      # verdict says what the runs show about how often the test fails.
+      # verdict says what the runs show about how often the test fails, and
+      # whether it leaves threads running.
       sig { params(r: Runner::Result).returns(String) }
       def verdict(r)
+        v = fail_verdict(r)
+        v += "; leaves threads running" if r.leaked.positive?
+        v
+      end
+
+      # leak_summary says how many threads a test left running, e.g. "12 after 12 runs, about one or more per run".
+      sig { params(r: Runner::Result).returns(String) }
+      def leak_summary(r)
+        s = "#{r.leaked} after #{plural(r.leak_runs, "run")}"
+        s += ", about one or more per run" if r.leak_runs > 1 && r.leaked >= r.leak_runs
+        s
+      end
+
+      sig { params(r: Runner::Result).returns(String) }
+      def fail_verdict(r)
         case r.status
         when "error"
           msg = r.err.lines.first.to_s.chomp

@@ -11,6 +11,9 @@ inputs:
   budget:
     description: Total time to spend rerunning tests, e.g. 2m.
     default: 2m
+  leaks:
+    description: Report threads tests leave running after they end.
+    default: "true"
   fail-on-flaky:
     description: Fail the job when a test fails at least once.
     default: "true"
@@ -58,6 +61,7 @@ runs:
         BASE_REF: ${{ github.base_ref }}
         BUDGET: ${{ inputs.budget }}
         RUBY_CMD: ${{ inputs.ruby }}
+        LEAKS: ${{ inputs.leaks }}
       run: |
         base="$BASE"
         if [ -z "$base" ]; then
@@ -74,7 +78,7 @@ runs:
           exit 1
         fi
         set +e
-        flakegate -base "$base" -budget "$BUDGET" ${RUBY_CMD:+-ruby "$RUBY_CMD"} -markdown "$RUNNER_TEMP/flakegate.md"
+        flakegate -base "$base" -budget "$BUDGET" -leaks="$LEAKS" ${RUBY_CMD:+-ruby "$RUBY_CMD"} -markdown "$RUNNER_TEMP/flakegate.md"
         code=$?
         set -e
         case $code in

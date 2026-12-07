@@ -41,12 +41,17 @@ jobs:
           # Minitest is the one Ruby 2.7 bundles (5.13); RSpec 3 still supports 2.7.
           gem install --no-document rspec-core -v '~> 3.0'
           ruby -rminitest -e 'puts "minitest #{Minitest::VERSION}"'
-          FLAKEGATE_EVENTS=minitest.jsonl ruby lib/flakegate/driver/minitest.rb \
-            '{"mode":"run","file":"test/fixtures/flaky/flaky_test.rb","tests":["test_stable","44"],"count":5,"scope":"file","seed":1}'
-          test "$(grep -c '"event":"pass"' minitest.jsonl)" -eq 20
-          FLAKEGATE_EVENTS=rspec.jsonl ruby lib/flakegate/driver/rspec.rb \
-            '{"mode":"run","file":"test/fixtures/flaky/flaky_spec.rb","tests":["12","36"],"count":5,"scope":"alone","seed":1}'
-          test "$(grep -c '"event":"pass"' rspec.jsonl)" -eq 20
+          # Two commands to one process: each must run, as later rounds reuse it.
+          run='{"op":"run","tests":["test_stable","44"],"count":5,"seed":1}'
+          printf '%s\n%s\n' "$run" "$run" | FLAKEGATE_EVENTS=minitest.jsonl ruby lib/flakegate/driver/minitest.rb \
+            '{"file":"test/fixtures/flaky/flaky_test.rb","scope":"file"}'
+          test "$(grep -c '"event":"pass"' minitest.jsonl)" -eq 40
+          test "$(grep -c '"event":"done"' minitest.jsonl)" -eq 2
+          run='{"op":"run","tests":["12","36"],"count":5,"seed":1}'
+          printf '%s\n%s\n' "$run" "$run" | FLAKEGATE_EVENTS=rspec.jsonl ruby lib/flakegate/driver/rspec.rb \
+            '{"file":"test/fixtures/flaky/flaky_spec.rb","scope":"alone"}'
+          test "$(grep -c '"event":"pass"' rspec.jsonl)" -eq 40
+          test "$(grep -c '"event":"done"' rspec.jsonl)" -eq 2
 
   # The action must install for callers on the oldest Ruby it supports.
   install-as-action:
@@ -81,5 +86,5 @@ jobs:
           bundler-cache: true
       - uses: ./
         with:
-          budget: 3m
+          budget: 1m
           fail-on-flaky: "false" # report only, until its own timing-based tests are proven on CI runners

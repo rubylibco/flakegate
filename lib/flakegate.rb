@@ -11,6 +11,7 @@ module Flakegate; end
 
 require_relative "flakegate/version"
 require_relative "flakegate/shell"
+require_relative "flakegate/workers" # before runner, whose options name it
 require_relative "flakegate/runner"
 require_relative "flakegate/diagnose"
 require_relative "flakegate/changes"
