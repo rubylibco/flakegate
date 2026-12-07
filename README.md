@@ -125,7 +125,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           bundler-cache: true
-      - uses: rubylibco/flakegate@v0.3.0
+      - uses: rubylibco/flakegate@v0.4.0
 ```
 
 flakegate then comments on each pull request with the results and fails the
