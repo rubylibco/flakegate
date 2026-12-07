@@ -52,6 +52,34 @@ jobs:
             '{"file":"test/fixtures/flaky/flaky_spec.rb","scope":"alone"}'
           test "$(grep -c '"event":"pass"' rspec.jsonl)" -eq 40
           test "$(grep -c '"event":"done"' rspec.jsonl)" -eq 2
+      - name: Fork drivers from the preloader as flakegate does
+        run: |
+          cat > preload_check.rb <<'RUBY'
+          require "json"
+          require "socket"
+          %w[minitest rspec].zip(%w[test/fixtures/flaky/flaky_test.rb test/fixtures/flaky/flaky_spec.rb]).each do |fw, file|
+            ours, theirs = UNIXSocket.pair
+            pid = spawn("ruby", "lib/flakegate/driver/preload.rb", JSON.generate("framework" => fw), 3 => theirs)
+            theirs.close
+            raise "#{fw}: preloader said #{ours.gets.inspect}" unless ours.gets == "ready\n"
+            events = File.expand_path("#{fw}-fork.jsonl")
+            r, w = IO.pipe
+            ours.send_io(r)
+            ours.puts JSON.generate("file" => file, "scope" => "file", "events" => events,
+                                    "stderr" => "#{events}.err", "status" => "#{events}.status")
+            r.close
+            ours.gets
+            w.puts JSON.generate("op" => "run", "tests" => [fw == "rspec" ? "12" : "test_stable"], "count" => 5, "seed" => 1)
+            w.close
+            sleep 0.1 until File.exist?("#{events}.status")
+            passes = File.readlines(events).count { |l| l.include?('"event":"pass"') }
+            raise "#{fw}: #{passes} passes, #{File.read("#{events}.status")}: #{File.read("#{events}.err")}" unless passes == 5
+            ours.close
+            Process.wait(pid)
+            puts "#{fw}: forked driver ran 5 times"
+          end
+          RUBY
+          ruby preload_check.rb
 
   # The action must install for callers on the oldest Ruby it supports.
   install-as-action:

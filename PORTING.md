@@ -60,7 +60,11 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   reruns it. Ruby's counterpart, `Workers`, keeps each driver process running
   between rounds: one per test run alone (ended when that test's turn is over)
   and one per file run whole (which also lists the file's tests). Without
-  `Workers` in `Options`, a call starts and ends its own process.
+  `Workers` in `Options`, a call starts and ends its own process. Go has no
+  counterpart for the `Preloader` (`driver/preload.rb`): it loads the test
+  helpers once per project and framework and forks each worker from that,
+  since loading an app is the cost Go's prebuilt binaries do not have. It is
+  on by default; `-preload=false` turns it off.
 - **Leaks.** Go reports goroutines a test leaves running, through a `TestMain`
   it adds with `-overlay`. Ruby reports threads instead: the driver notes the
   threads before a `run` command and, after it, the new ones still running

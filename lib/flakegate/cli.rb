@@ -45,6 +45,7 @@ module Flakegate
         fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
+        fs.define("preload", :bool, true, "load the test helpers once and fork each test's process from that; turn off if the app breaks when forked")
         fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
         fs.define("ruby", :string, "", "command that runs Ruby in the project (default \"bundle exec ruby\" with a Gemfile, else ruby)")
         begin
@@ -105,7 +106,7 @@ module Flakegate
           end
         end
 
-        workers = Runner::Workers.new
+        workers = Runner::Workers.new(preload: fs.bool("preload"))
         start = Runner.now
         stopped = T.let(nil, T.nilable(String))
         begin
@@ -123,6 +124,7 @@ module Flakegate
         ensure
           workers.close
         end
+        workers.preload_failures.each { |f| stderr.puts "flakegate: could not preload #{f}; starting each test's process instead" }
         if results.empty? && stopped
           stderr.puts "flakegate: #{stopped}"
           return 2

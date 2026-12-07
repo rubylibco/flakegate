@@ -483,9 +483,9 @@ module Flakegate
       # call alone.
       sig { params(opts: Options, command: T::Hash[String, T.untyped]).returns(Output) }
       def call(opts, command)
-        pool = opts.workers || Workers.new
+        pool = opts.workers || Workers.new(preload: false) # one process anyway, so nothing to share
         begin
-          w = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby)
+          w = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby, cancel: opts.cancel)
           stop_stress = opts.condition.stress && command["op"] == "run" ? stress(cpus) : nil
           begin
             reply = w.call(command, timeout: opts.timeout, cancel: opts.cancel)

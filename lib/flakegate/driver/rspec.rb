@@ -15,12 +15,6 @@
 require_relative "serve"
 require "stringio"
 
-args = Flakegate::Driver.args
-events = Flakegate::Driver::Events.new
-%w[lib spec].each { |d| $LOAD_PATH.unshift(File.expand_path(d)) }
-
-require "rspec/core"
-
 # FlakegateCollector hears each example finish.
 class FlakegateCollector
   attr_reader :finished
@@ -112,4 +106,32 @@ class FlakegateRSpecAdapter
   end
 end
 
-Flakegate::Driver.serve(FlakegateRSpecAdapter.new(args.fetch("file"), args.fetch("scope"), events), events)
+# FlakegateRSpec starts the driver, by itself or from driver/preload.rb.
+module FlakegateRSpec
+  def self.boot
+    %w[lib spec].each { |d| $LOAD_PATH.unshift(File.expand_path(d)) }
+    require "rspec/core"
+  end
+
+  # preload boots and loads what .rspec requires (spec_helper) and
+  # rails_helper, which spec files require and which loads the app, so a
+  # process forked from this one starts with them loaded.
+  def self.preload
+    boot
+    opts = RSpec::Core::ConfigurationOptions.new([]).options
+    Array(opts[:libs]).each { |l| $LOAD_PATH.unshift(File.expand_path(l)) }
+    Array(opts[:requires]).each { |r| require r }
+    require "rails_helper" if File.exist?("spec/rails_helper.rb")
+  end
+
+  # start serves commands for file until stdin closes.
+  def self.start(file, scope, events)
+    Flakegate::Driver.serve(FlakegateRSpecAdapter.new(file, scope, events), events)
+  end
+end
+
+unless defined?(Flakegate::Driver::PRELOAD)
+  args = Flakegate::Driver.args
+  FlakegateRSpec.boot
+  FlakegateRSpec.start(args.fetch("file"), args.fetch("scope"), Flakegate::Driver::Events.new)
+end
