@@ -57,11 +57,15 @@ jobs:
           cat > preload_check.rb <<'RUBY'
           require "json"
           require "socket"
-          %w[minitest rspec].zip(%w[test/fixtures/flaky/flaky_test.rb test/fixtures/flaky/flaky_spec.rb]).each do |fw, file|
+          # From the fixtures, as a project with no helpers: this repo's own need sorbet-runtime.
+          dir = "test/fixtures/flaky"
+          %w[minitest rspec].zip(%w[flaky_test.rb flaky_spec.rb]).each do |fw, file|
             ours, theirs = UNIXSocket.pair
-            pid = spawn("ruby", "lib/flakegate/driver/preload.rb", JSON.generate("framework" => fw), 3 => theirs)
+            pid = spawn("ruby", File.expand_path("lib/flakegate/driver/preload.rb"), JSON.generate("framework" => fw),
+                        3 => theirs, chdir: dir)
             theirs.close
-            raise "#{fw}: preloader said #{ours.gets.inspect}" unless ours.gets == "ready\n"
+            said = ours.gets
+            raise "#{fw}: preloader said #{said.inspect}" unless said == "ready\n"
             events = File.expand_path("#{fw}-fork.jsonl")
             r, w = IO.pipe
             ours.send_io(r)
