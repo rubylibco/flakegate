@@ -79,6 +79,20 @@ class ReportTest < Minitest::Test
     assert_operator got.index("`test_crash` |"), :<, got.index("`test_stable` |")
   end
 
+  def test_markdown_report_leak
+    leak = Runner::Result.new(file: "test/a_test.rb", test: "test_a", name: "ATest#test_a", passes: 12,
+                              leaked: 12, leak_runs: 12, leak: ["thread is waiting, at:", "    test/a_test.rb:9:in 'pop'"])
+    got = MdReport.new(base: "main", budget: 60.0, results: [Runner::Result.new(file: "test/a_test.rb", test: "test_b", passes: 9), leak]).to_s
+    [
+      "### Flake check: 2 tests, none failed (1 leaves threads running)",
+      "| `ATest#test_a` | `test/a_test.rb:test_a` | 0/12 | stable: fails <22% of runs (95% confidence); leaves threads running |",
+      "<code>ATest#test_a</code> stable: details</summary>",
+      "**Leaves threads running:** 12 after 12 runs, about one or more per run. To fix it, stop every thread",
+      "test/a_test.rb:9:in 'pop'",
+    ].each { |want| assert_includes got, want }
+    assert_operator got.index("ATest#test_a"), :<, got.index("test_b")
+  end
+
   def test_durations
     assert_equal "2m0s", Format.duration(120)
     assert_equal "1m30s", Format.duration(90)

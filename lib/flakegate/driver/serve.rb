@@ -1,0 +1,158 @@
+# typed: true
+# frozen_string_literal: true
+
+require "json"
+
+module Flakegate
+  # Driver holds what the test drivers share. A driver runs inside the
+  # project's test process: it loads one test file once, then serves commands
+  # from flakegate until its stdin closes, so later rounds of runs pay nothing
+  # to start Ruby or load the app. It uses only Ruby's standard library and
+  # the test framework, and keeps to what Ruby 2.6 has, since it runs on the
+  # project's Ruby with the project's bundle.
+  #
+  # Commands are JSON lines on stdin:
+  #
+  #   {"op":"list","tests":["12"]}                        find the tests
+  #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
+  #   {"op":"run",...,"leaks":true}                       and report threads they leave running
+  #
+  # Events are JSON lines in $FLAKEGATE_EVENTS, and every command ends with done:
+  #
+  #   {"event":"found","test":"12","name":"Order#total adds items"}
+  #   {"event":"missing","test":"99","why":"no test there"}
+  #   {"event":"pass","test":"12"}
+  #   {"event":"fail","test":"12","seed":4242,"output":["spec/order_spec.rb:14: expected 3, got 2"]}
+  #   {"event":"skip","test":"12"}
+  #   {"event":"timing","seconds":1.25}
+  #   {"event":"leaks","count":2,"stack":["thread ... is sleeping", ...]}
+  #   {"event":"done"}
+  #   {"event":"error","message":"loading spec/order_spec.rb: NameError: ..."}
+  module Driver
+    def self.args
+      JSON.parse(ARGV.fetch(0))
+    end
+
+    # Events writes events to the file the runner reads.
+    class Events
+      def initialize(path = ENV.fetch("FLAKEGATE_EVENTS"))
+        @io = File.open(path, "a")
+        @io.sync = true
+      end
+
+      def emit(event)
+        @io.puts(JSON.generate(event))
+      end
+
+      def error(message)
+        emit("event" => "error", "message" => message)
+        warn message
+      end
+    end
+
+    # serve runs commands with adapter until stdin closes. The adapter knows
+    # the test framework:
+    #
+    #   resolve(test) -> [keys, name, why]: the tests test names, by the
+    #     framework's own keys, and its name; or nil keys and why not.
+    #   run_once(keys, seed) { |key, outcome, output| }: runs the tests once,
+    #     with the rest of the file if it was started for that, and yields how
+    #     each test that ran ended: :pass, :fail or :skip.
+    def self.serve(adapter, events)
+      commands = $stdin.dup
+      $stdin.reopen(File::NULL) # the tests themselves get no input
+      resolved = {}
+      commands.each_line do |line|
+        cmd = JSON.parse(line)
+        tests = cmd.fetch("tests")
+        tests.each do |test|
+          next if resolved.key?(test)
+
+          keys, name, why = adapter.resolve(test)
+          resolved[test] = keys
+          if keys
+            events.emit("event" => "found", "test" => test, "name" => name)
+          else
+            events.emit("event" => "missing", "test" => test, "why" => why)
+          end
+        end
+        run(adapter, events, tests, resolved, cmd) if cmd["op"] == "run"
+        events.emit("event" => "done")
+      end
+    end
+
+    def self.run(adapter, events, tests, resolved, cmd)
+      wanted = {} # key => tests as given
+      tests.each { |t| (resolved[t] || []).each { |k| (wanted[k] ||= []) << t } }
+      return if wanted.empty?
+
+      before = cmd["leaks"] ? Thread.list : nil
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      seed = cmd.fetch("seed").to_i
+      cmd.fetch("count").times do |i|
+        run_seed = (seed + i) % 0xFFFF
+        srand run_seed
+        adapter.run_once(wanted.keys, run_seed) do |key, outcome, output|
+          (wanted[key] || []).each do |test|
+            ev = { "event" => outcome.to_s, "test" => test }
+            ev.merge!("seed" => run_seed, "output" => output) if outcome == :fail
+            events.emit(ev)
+          end
+        end
+      end
+      # The time the runs took, without loading: the runner budgets by it.
+      events.emit("event" => "timing", "seconds" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+      report_leaks(events, before) if before
+    end
+
+    # IGNORED_THREADS are threads Ruby and common gems start once, on first
+    # use, and keep: started by a test, they are not its leak.
+    IGNORED_THREADS = ["Timeout stdlib thread", "connection_pool.reaper"].freeze
+
+    # report_leaks reports the threads started since before that are still
+    # running, after giving those that are finishing about a second.
+    def self.report_leaks(events, before)
+      running = lambda { (Thread.list - before).select { |t| t.alive? && !IGNORED_THREADS.include?(t.name.to_s) } }
+      leaked = running.call
+      wait = 0.001
+      until leaked.empty? || wait > 0.512
+        sleep wait
+        wait *= 2
+        leaked = running.call
+      end
+      events.emit("event" => "leaks", "count" => leaked.size, "stack" => leaked.first ? thread_stack(leaked.first) : [])
+    end
+
+    # thread_stack describes a thread: where it is now and where it was started.
+    def self.thread_stack(thread)
+      root = "#{Dir.pwd}/"
+      short = lambda { |l| "    #{l.to_s.delete_prefix(root)}" }
+      status = { "sleep" => "waiting", "run" => "running" }.fetch(thread.status.to_s, thread.status.to_s)
+      lines = ["thread #{thread.name ? "#{thread.name.inspect} " : ""}is #{status}, at:"]
+      lines.concat(Array(thread.backtrace).first(5).map(&short))
+      origin = THREAD_ORIGINS[thread]
+      if origin
+        lines << "started by:"
+        lines.concat(origin.first(5).map(&short))
+      end
+      lines
+    end
+
+    # THREAD_ORIGINS holds where each thread was started.
+    THREAD_ORIGINS = ObjectSpace::WeakMap.new
+
+    # ThreadOrigin notes where each thread is started, so a leaked thread can
+    # be traced to the test that started it.
+    ThreadOrigin = Module.new do
+      define_method(:initialize) do |*args, &block|
+        super(*args, &block)
+        # Without Thread.new itself, flakegate's own frames and the gems', which leaves the test's.
+        origin = Array(Kernel.caller(2)).reject do |l|
+          l.include?("/flakegate/driver/") || l.include?("/gems/") || l.include?("/lib/ruby/") || l.start_with?("<internal:")
+        end
+        THREAD_ORIGINS[self] = origin
+      end
+    end
+    Thread.prepend(ThreadOrigin)
+  end
+end

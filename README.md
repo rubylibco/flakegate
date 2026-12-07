@@ -73,6 +73,7 @@ Common options:
 | --- | --- |
 | `-base main` | Branch to compare against |
 | `-budget 2m` | How long to spend running tests |
+| `-leaks=false` | Don't report threads tests leave running |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
 | `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
 | `-ruby "bin/rails runner"` | How to run Ruby in your project, if not `bundle exec ruby` |
@@ -83,6 +84,17 @@ Name a test by its file and a line in it (`spec/orders_spec.rb:12`, as
 `rspec` takes it), by an RSpec id (`spec/orders_spec.rb[1:2]`), or by its
 Minitest name (`test/cart_test.rb:test_add_item` or
 `test/cart_test.rb:CartTest#test_add_item`).
+
+flakegate also reports tests that leave threads running after they end,
+even when they pass. A leaked thread keeps running into later tests, where it
+can change shared state or make them fail. The report shows where the thread
+is stuck and where the test started it. Leaks don't change the exit code. A
+test is checked for them when it runs alone, so another test's threads are
+not blamed on it.
+
+flakegate keeps each test's process running between rounds of runs, so your
+app boots once per test (and once per file for the runs with the rest of the
+file), not once per round.
 
 When a test fails only with the rest of its file, its reproduce command is
 your test framework's own, with the seed of the run that failed, which replays

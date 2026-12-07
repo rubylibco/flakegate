@@ -87,6 +87,12 @@ module Flakegate
       # a test run with its file, this includes the rest of the file's tests.
       prop :seconds, Float, default: 0.0
 
+      # Threads the test left running after it ended, from the call that left
+      # the most. Zero when it left none or was not checked.
+      prop :leaked, Integer, default: 0
+      prop :leak_runs, Integer, default: 0 # runs of the test in that call: leaked close to it means every run leaks
+      prop :leak, T::Array[String], default: [] # where the first thread left running in that call is, and who started it
+
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
       def display_name = name.empty? ? test : name
@@ -138,6 +144,11 @@ module Flakegate
         self.skips += other.skips
         self.seconds += other.seconds
         self.name = other.name if name.empty?
+        if other.leaked > leaked
+          self.leaked = other.leaked
+          self.leak_runs = other.leak_runs
+          self.leak = other.leak
+        end
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -164,6 +175,8 @@ module Flakegate
       const :condition, Condition, default: Condition.new
       const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
       const :cancel, T.nilable(Cancel)
+      const :workers, T.nilable(Workers) # keep the test process for later calls; nil means one process per call
+      const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -184,6 +197,8 @@ module Flakegate
       const :max_runs, Integer # most runs per test
       const :conditions, T::Array[Condition], default: [] # rotated round by round; empty means one default condition
       const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
+      const :workers, T.nilable(Workers) # keep each test process for later rounds; nil means one process per round
+      const :leaks, T::Boolean, default: false # report threads tests leave running
     end
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
@@ -194,6 +209,9 @@ module Flakegate
 
     # MAX_FAILURE_LINES caps how much of a failed run's output is kept.
     MAX_FAILURE_LINES = 8
+
+    # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
+    MAX_LEAK_LINES = 12
 
     DRIVERS = T.let({
       rspec: File.expand_path("driver/rspec.rb", __dir__),
@@ -229,7 +247,11 @@ module Flakegate
         raise Error, "count must be at least 1, got #{opts.count}" if opts.count < 1
 
         cond = opts.condition
-        out = drive(opts, mode: "run")
+        command = { "op" => "run", "tests" => opts.tests, "count" => opts.count, "seed" => Random.new_seed % 0xFFFF }
+        # Run with its file or with other tests, a thread left running could be
+        # any test's, so leaks are checked only for one test run alone.
+        command["leaks"] = true if opts.leaks && cond.scope == Scope::Alone && opts.tests.size == 1
+        out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
         seconds = out.events.select { |ev| ev["event"] == "timing" }.sum(0.0) { |ev| ev["seconds"].to_f }
         by_test.each_value { |r| r.seconds = seconds }
@@ -253,9 +275,15 @@ module Flakegate
           end
         end
 
+        leaks = out.events.find { |ev| ev["event"] == "leaks" }
         results = opts.tests.map do |t|
           r = T.must(by_test[t])
           r.tallies = [Tally.new(condition: cond, passes: r.passes, fails: r.fails)]
+          if leaks && leaks["count"].to_i.positive?
+            r.leaked = leaks["count"].to_i
+            r.leak_runs = r.runs + r.skips
+            r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
+          end
           r
         end
         missing = results.select { |r| r.runs.zero? && r.skips.zero? }
@@ -263,7 +291,7 @@ module Flakegate
           raise Error, "#{opts.file} failed before running any test: #{out.status}\n#{out.message}".strip
         end
         unless missing.empty?
-          raise Error, "tests not found in #{opts.file}: #{missing.map(&:test).join(", ")}#{out.why_missing(missing.map(&:test))}"
+          raise Error, "tests not found in #{opts.file}: #{missing.map(&:test).join(", ")}#{why_missing(out.events, missing.map(&:test))}"
         end
 
         results
@@ -272,10 +300,15 @@ module Flakegate
       # missing returns which of tests are not in file, after loading it without
       # running any test, like `go test -list`. It raises Error if the file does not load.
       # Found tests' names are stored in names, by test.
-      sig { params(dir: String, file: String, tests: T::Array[String], names: T::Hash[String, String], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(T::Array[String]) }
-      def missing(dir, file, tests, names: {}, ruby: nil, cancel: nil)
-        opts = Options.new(dir: dir, file: file, tests: tests, count: 1, ruby: ruby, cancel: cancel)
-        out = drive(opts, mode: "list")
+      sig do
+        params(dir: String, file: String, tests: T::Array[String], names: T::Hash[String, String], ruby: T.nilable(T::Array[String]),
+               cancel: T.nilable(Cancel), workers: T.nilable(Workers)).returns(T::Array[String])
+      end
+      def missing(dir, file, tests, names: {}, ruby: nil, cancel: nil, workers: nil)
+        # Listed by the worker that runs the whole file, which later rounds reuse.
+        opts = Options.new(dir: dir, file: file, tests: tests, count: 1, ruby: ruby, cancel: cancel, workers: workers,
+                           condition: Condition.new(scope: Scope::WithFile))
+        out = call(opts, { "op" => "list", "tests" => tests })
         found = out.events.select { |ev| ev["event"] == "found" }
         raise Error, "listing tests in #{file}: #{out.status}\n#{out.message}".strip if found.empty? && !out.ok
 
@@ -330,7 +363,7 @@ module Flakegate
         raise Error, "max runs must be at least 1, got #{budget.max_runs}" if budget.max_runs < 1
 
         conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
-        names = check_targets(targets, ruby: budget.ruby, cancel: cancel)
+        names = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers)
         deadline = now + budget.total
         results = T.let([], T::Array[Result])
         targets.each_with_index do |t, i|
@@ -343,6 +376,8 @@ module Flakegate
             return [results, e.message]
           rescue Error => e
             r.err = e.message
+          ensure
+            budget.workers&.release(t.dir, t.file, [t.test])
           end
           results << r
         end
@@ -357,12 +392,15 @@ module Flakegate
 
       # check_targets raises Error if any target's test is not in its file, and
       # returns the found tests' names by [dir, file, test].
-      sig { params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(T::Hash[[String, String, String], String]) }
-      def check_targets(targets, ruby:, cancel:)
+      sig do
+        params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel),
+               workers: T.nilable(Workers)).returns(T::Hash[[String, String, String], String])
+      end
+      def check_targets(targets, ruby:, cancel:, workers:)
         names = T.let({}, T::Hash[[String, String, String], String])
         targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
           found = T.let({}, T::Hash[String, String])
-          missing = missing(dir, file, ts.map(&:test), names: found, ruby: ruby, cancel: cancel)
+          missing = missing(dir, file, ts.map(&:test), names: found, ruby: ruby, cancel: cancel, workers: workers)
           raise Error, "tests not found in #{file}: #{missing.join(", ")}" unless missing.empty?
 
           found.each { |test, name| names[[dir, file, test]] = name }
@@ -403,7 +441,8 @@ module Flakegate
           round_start = now
           rs = run(Options.new(
             dir: t.dir, file: t.file, tests: [t.test], count: count,
-            condition: T.must(conditions[ci]), ruby: b.ruby, cancel: cancel,
+            condition: T.must(conditions[ci]), ruby: b.ruby, cancel: cancel, workers: b.workers,
+            leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
             timeout: [2 * share, 60.0].max # a hung test should not run forever
           ))
           # On cancel run raises Cancelled, dropping this round: the test killed
@@ -431,49 +470,39 @@ module Flakegate
       sig { params(runs: T::Array[Integer], n: Integer).returns(T::Boolean) }
       def all_at(runs, n) = runs.all? { |r| r >= n }
 
-
-      # DriverOutput is what one driver process reported.
-      class DriverOutput < T::Struct
-        extend T::Sig
-
+      # Output is what a driver did for one call.
+      class Output < T::Struct
         const :events, T::Array[T::Hash[String, T.untyped]]
         const :ok, T::Boolean
         const :status, String
         const :message, String # stderr and load errors, for when it could not run
+      end
 
-        # why_missing explains why tests were not found, from the driver's notes.
-        sig { params(tests: T::Array[String]).returns(String) }
-        def why_missing(tests)
-          notes = events.select { |ev| ev["event"] == "missing" && tests.include?(ev["test"].to_s) && ev["why"] }
-          notes.map { |ev| "\n  #{ev["test"]}: #{ev["why"]}" }.join
+      # call sends command to the worker for opts, under opts' condition, and
+      # returns what it did. Without opts.workers it starts a process for this
+      # call alone.
+      sig { params(opts: Options, command: T::Hash[String, T.untyped]).returns(Output) }
+      def call(opts, command)
+        pool = opts.workers || Workers.new
+        begin
+          w = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby)
+          stop_stress = opts.condition.stress && command["op"] == "run" ? stress(cpus) : nil
+          begin
+            reply = w.call(command, timeout: opts.timeout, cancel: opts.cancel)
+          ensure
+            stop_stress&.call
+          end
+          Output.new(events: reply.events, ok: reply.ok, status: reply.status, message: reply.ok ? "" : w.message(reply.events))
+        ensure
+          pool.close unless opts.workers
         end
       end
 
-      sig { params(opts: Options, mode: String).returns(DriverOutput) }
-      def drive(opts, mode:)
-        fw = framework(opts.file)
-        events_file = Tempfile.new(["flakegate", ".jsonl"])
-        args = {
-          "mode" => mode, "file" => opts.file, "tests" => opts.tests, "count" => opts.count,
-          "scope" => opts.condition.scope.serialize, "seed" => Random.new_seed % 0xFFFF,
-        }
-        cmd = [*(opts.ruby || ruby_command(opts.dir)), T.must(DRIVERS[fw]), JSON.generate(args)]
-        stop_stress = opts.condition.stress && mode == "run" ? stress(cpus) : nil
-        begin
-          res = Shell.run(cmd, dir: opts.dir, env: { "FLAKEGATE_EVENTS" => T.must(events_file.path) },
-                               timeout: opts.timeout, cancel: opts.cancel)
-        ensure
-          stop_stress&.call
-        end
-        events = File.readlines(T.must(events_file.path)).filter_map do |line|
-          JSON.parse(line)
-        rescue JSON::ParserError
-          nil
-        end
-        events_file.close!
-        errors = events.select { |ev| ev["event"] == "error" }.map { |ev| ev["message"].to_s }
-        message = [*errors, res.stderr.strip.lines.last(20).join].reject(&:empty?).join("\n")
-        DriverOutput.new(events: events, ok: res.success, status: res.status, message: message)
+      # why_missing explains why tests were not found, from the driver's notes.
+      sig { params(events: T::Array[T::Hash[String, T.untyped]], tests: T::Array[String]).returns(String) }
+      def why_missing(events, tests)
+        notes = events.select { |ev| ev["event"] == "missing" && tests.include?(ev["test"].to_s) && ev["why"] }
+        notes.map { |ev| "\n  #{ev["test"]}: #{ev["why"]}" }.join
       end
 
       # repro returns a command that replays the call that failed. With the
