@@ -242,9 +242,9 @@ module Flakegate
         end
       end
 
-      # fork returns a worker forked for file under scope, or nil if the
-      # preloader is gone.
-      sig { params(file: String, scope: Scope).returns(T.nilable(Worker)) }
+      # fork returns a worker forked for file under scope ("alone", "file", or
+      # "order" with a directory), or nil if the preloader is gone.
+      sig { params(file: String, scope: String).returns(T.nilable(Worker)) }
       def fork(file, scope)
         return nil if @failed
 
@@ -252,7 +252,7 @@ module Flakegate
         reader, input = IO.pipe
         begin
           @sock.send_io(reader)
-          @sock.puts(JSON.generate("file" => file, "scope" => scope.serialize, "events" => files.events,
+          @sock.puts(JSON.generate("file" => file, "scope" => scope, "events" => files.events,
                                    "stderr" => files.stderr, "status" => files.status))
         rescue IOError, SystemCallError
           @failed = "the preloader exited"
@@ -360,10 +360,23 @@ module Flakegate
         w&.close
         ruby_cmd = ruby || Runner.ruby_command(dir)
         fw = Runner.framework(file)
-        w = preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(file, scope)
+        w = preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(file, scope.serialize)
         w ||= Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => file, "scope" => scope.serialize)], dir)
         @started += 1
         @by_key[key] = w
+      end
+
+      # fresh starts a worker that runs fw's tests in group, a directory,
+      # together, for one call: each call gets a new process, so no run leaves
+      # state behind for the next. The caller closes it.
+      sig do
+        params(dir: String, group: String, fw: Symbol, ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(Worker)
+      end
+      def fresh(dir, group, fw, ruby, cancel: nil)
+        ruby_cmd = ruby || Runner.ruby_command(dir)
+        @started += 1
+        preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(group, "order") ||
+          Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => group, "scope" => "order")], dir)
       end
 
       # release ends the workers that run tests alone, as they serve nothing

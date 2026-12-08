@@ -43,6 +43,22 @@ class CLITest < Minitest::Test
     assert_includes out, "likely cause: async wait"
   end
 
+  # The order check finds a test that fails after another, and fails the run.
+  def test_run_reports_order_deps
+    group = "#{FIXTURES}/order"
+    code, out, err = run_cli("-test", "#{group}/victim_test.rb:VictimTest#test_victim,#{group}/polluter_test.rb:PolluterTest#test_polluter",
+                             "-budget", "12s", "-stress=false")
+    ["VictimTest#test_victim (#{group}/victim_test.rb:8) fails after PolluterTest#test_polluter (#{group}/polluter_test.rb:13) (test order, #{group})",
+     "what to check: PolluterTest#test_polluter leaves state behind",
+     "cache not empty",
+     "reproduce: bundle exec ruby -Itest -e"].each { |want| assert_includes out, want }
+    assert_equal 1, code, "stdout #{out} stderr #{err}"
+
+    code, out, = run_cli("-test", "#{group}/victim_test.rb:VictimTest#test_victim", "-budget", "3s", "-stress=false", "-order=false")
+    assert_equal 0, code, out
+    refute_includes out, "test order"
+  end
+
   def test_bad_flags
     assert_equal 2, run_cli("-no-such-flag").first
     assert_equal 2, run_cli("-count", "-1").first

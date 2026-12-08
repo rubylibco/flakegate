@@ -74,6 +74,7 @@ Common options:
 | `-base main` | Branch to compare against |
 | `-budget 2m` | How long to spend running tests |
 | `-leaks=false` | Don't report threads tests leave running |
+| `-order=false` | Don't look for tests that fail after another test |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
 | `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
 | `-ruby "bin/rails runner"` | How to run Ruby in your project, if not `bundle exec ruby` |
@@ -84,6 +85,23 @@ Name a test by its file and a line in it (`spec/orders_spec.rb:12`, as
 `rspec` takes it), by an RSpec id (`spec/orders_spec.rb[1:2]`), or by its
 Minitest name (`test/cart_test.rb:test_add_item` or
 `test/cart_test.rb:CartTest#test_add_item`).
+
+flakegate also looks for tests that fail only after another test, which
+studies find among the most common flaky tests. It spends a quarter of the
+budget running all the tests in each affected test's directory (with its
+subdirectories) together, in shuffled orders, each run in a new process. When
+a test fails there but passes on its own, flakegate narrows the tests that ran
+before it down to the one that breaks it, and gives a command that replays
+that order:
+
+```
+Order total (spec/models/order_spec.rb:12) fails after Cart caches prices (spec/models/cart_spec.rb:30) (test order, spec/models)
+  what to check: Cart caches prices leaves state behind (a global, class attribute, cache, env var, stub or database row) that Order total depends on; restore it in an after hook in Cart caches prices, or have Order total set up its own
+  reproduce: bundle exec rspec './spec/models/cart_spec.rb[1:3]' './spec/models/order_spec.rb[1:1]' --seed 4242
+```
+
+Only pairs that involve an affected test are reported, so a pull request is
+not blamed for problems it doesn't touch. They make the run exit with 1.
 
 flakegate also reports tests that leave threads running after they end,
 even when they pass. A leaked thread keeps running into later tests, where it

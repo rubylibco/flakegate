@@ -5,6 +5,9 @@
 #
 #   ruby rspec.rb '{"file":"spec/order_spec.rb","scope":"alone"}'
 #
+# or, to run every spec in a directory together, with "scope":"order" and the
+# directory as "file".
+#
 # It boots RSpec once, reading .rspec, so spec_helper and the app load once,
 # and reloads only the spec file for each run, as RSpec.clear_examples allows.
 #
@@ -71,6 +74,17 @@ class FlakegateRSpecAdapter
     argv = @scope == "file" ? [@file, "--seed", seed.to_s] : [*keys, "--order", "defined"]
     rspec(argv).each do |example, outcome|
       yield example.id, outcome, (failure_output(example) if outcome == :fail)
+    end
+  end
+
+  # run_shuffled runs the specs in the directory it was started for, or just
+  # the examples keys names, in the order `rspec DIR --seed SEED` runs them.
+  # RSpec orders examples by a hash of their ids and the seed, so a subset
+  # runs in the order it has within the whole.
+  def run_shuffled(keys, seed)
+    rspec([*(keys.empty? ? [@file] : keys), "--seed", seed.to_s]).each do |example, outcome|
+      where = [example.metadata[:file_path].to_s.delete_prefix("./"), example.metadata[:line_number]]
+      yield example.id, where, example.full_description, outcome, (failure_output(example) if outcome == :fail)
     end
   end
 
