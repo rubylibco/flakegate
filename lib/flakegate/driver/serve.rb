@@ -69,6 +69,7 @@ module Flakegate
       commands = $stdin.dup
       $stdin.reopen(File::NULL) # the tests themselves get no input
       resolved = {}
+      found = {} # test => what resolve returned
       commands.each_line do |line|
         cmd = JSON.parse(line)
         if cmd["op"] == "shuffle"
@@ -78,9 +79,9 @@ module Flakegate
         end
         tests = cmd.fetch("tests")
         tests.each do |test|
-          next if resolved.key?(test)
-
-          keys, name, why = adapter.resolve(test)
+          # Resolved once, but reported on every command: a later list must find it too.
+          found[test] ||= adapter.resolve(test)
+          keys, name, why = found[test]
           resolved[test] = keys
           if keys
             events.emit("event" => "found", "test" => test, "name" => name)

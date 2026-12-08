@@ -11,8 +11,8 @@
 # It boots RSpec once, reading .rspec, so spec_helper and the app load once,
 # and reloads only the spec file for each run, as RSpec.clear_examples allows.
 #
-# Examples are named by a line in them, as `rspec FILE:LINE` takes it, or by
-# an RSpec id such as "[1:2]". A line names every example declared on it, as
+# Examples are named by a line in them, as `rspec FILE:LINE` takes it, by
+# an RSpec id such as "[1:2]", or by their full description. A line names every example declared on it, as
 # `it` in a loop declares them.
 
 require_relative "serve"
@@ -57,8 +57,12 @@ class FlakegateRSpecAdapter
   end
 
   def resolve(test)
-    where = test.start_with?("[") ? "#{@file}#{test}" : "#{@file}:#{test}"
-    found = rspec([where, "--dry-run"]).map(&:first).uniq(&:id)
+    found = if test.match?(/\A\d+\z/) || test.start_with?("[")
+              where = test.start_with?("[") ? "#{@file}#{test}" : "#{@file}:#{test}"
+              rspec([where, "--dry-run"]).map(&:first).uniq(&:id)
+            else # a full description, which stays the same when lines move
+              rspec([@file, "--dry-run"]).map(&:first).select { |e| e.full_description == test }.uniq(&:id)
+            end
     lines = found.map { |e| e.metadata[:line_number] }.uniq
     return [nil, nil, "no example there"] if found.empty?
     if lines.size > 1

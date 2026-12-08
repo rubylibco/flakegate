@@ -23,7 +23,11 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    random order, the test alone while every CPU is kept busy, and the test
    alone in a time zone whose date differs from UTC's, because leftover state,
    a busy machine and the hour of the day bring out flaky tests much sooner.
-3. **Reports the result.** A test that never failed gets an honest bound, like
+3. **Checks the base branch.** Each test that failed is rerun on the commit
+   your branch started from, under the same conditions. A test that fails
+   about as often there is reported, but doesn't fail your branch: it was
+   flaky before your change.
+4. **Reports the result.** A test that never failed gets an honest bound, like
    "fails <0.3% of runs". A flaky test gets its likely cause, its error
    message and a command to reproduce it.
 
@@ -63,8 +67,8 @@ CartTest#test_add_item flaky
   reproduce: bundle exec ruby -Itest test/cart_test.rb --seed 4242
 ```
 
-It exits with 0 if every test is stable, 1 if any test failed at least once,
-and 2 if it could not run. Test names are checked before any run, so a typo
+It exits with 0 if every test is stable, 1 if any test failed at least once
+and didn't fail as often before your change, and 2 if it could not run. Test names are checked before any run, so a typo
 fails in seconds. If one test cannot be run, or you stop flakegate early, it
 still reports every result it has, and exits with 2.
 
@@ -77,6 +81,7 @@ Common options:
 | `-leaks=false` | Don't report threads tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
+| `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
 | `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
 | `-ruby "bin/rails runner"` | How to run Ruby in your project, if not `bundle exec ruby` |
@@ -104,6 +109,25 @@ Order total (spec/models/order_spec.rb:12) fails after Cart caches prices (spec/
 
 Only pairs that involve an affected test are reported, so a pull request is
 not blamed for problems it doesn't touch. They make the run exit with 1.
+
+When a test fails, flakegate checks out the commit your branch started from
+in a temporary git worktree and reruns the test there, up to as many times
+and under the same conditions. This takes up to the budget again, and only
+when a test failed. The test is found there by its name, since its line may
+have moved. Each failing test then says what the base branch shows:
+
+```
+spec/models/order_spec.rb:12  Order totals  4/1000 failed  flaky  fails about 0.40% of runs; never failed on base 3f2a9c1 (0/1000)
+spec/models/refund_spec.rb:8  Refund works  9/1000 failed  flaky  fails about 0.90% of runs; fails as often on base 3f2a9c1 (8/1000), so not caused by this change
+```
+
+A test is blamed on your branch if it is new, never failed on base, or fails
+clearly more often than on base (at least twice as often, and unlikely to be
+chance). If the base commit can't be checked, for example because its gems
+aren't installed, the failure is blamed too. Files git ignores but your tests
+need (`.bundle`, `vendor/bundle`, `config/database.yml`, `config/master.key`,
+`config/credentials`, `.env.test`) are linked into the worktree from your
+checkout. Base runs use the same test database as your branch.
 
 flakegate also reports tests that leave threads running after they end,
 even when they pass. A leaked thread keeps running into later tests, where it

@@ -4,7 +4,7 @@ This is a port of [golibco/flakegate](https://github.com/golibco/flakegate).
 It follows the Go code file for file and function for function, so a change
 to the Go version can be carried over by reading its diff.
 
-**Ported up to Go commit:** `8091461` (Merge pull request #24 from golibco/release-v0.4.0)
+**Ported up to Go commit:** `12eaed3` (Merge pull request #26 from golibco/release-v0.5.0)
 
 ## Syncing a Go change
 
@@ -22,11 +22,12 @@ it applies at all, and note the decision here.
 
 | Go | Ruby |
 | --- | --- |
-| `main.go` | `lib/flakegate/cli.rb` (`run`, `run_stress`, `conditions`, `print_details`, `run_count`, `find_order_deps`, `print_order_dep`), `lib/flakegate/report.rb` (`Format.verdict`, `percent`, `plural`), `exe/flakegate` |
+| `main.go` | `lib/flakegate/cli.rb` (`run`, `run_stress`, `conditions`, `print_details`, `run_count`, `find_order_deps`, `print_order_dep`, `check_base`), `lib/flakegate/report.rb` (`Format.verdict`, `percent`, `plural`), `exe/flakegate` |
 | `report.go` | `lib/flakegate/report.rb` (`MdReport`, `MD_MARKER`, `sorted_bad`, `cell`) |
 | `internal/changes/changes.go` | `lib/flakegate/changes.rb` (`find`, `parse_diff`, `Graph`, `affected_tests`) |
 | `internal/runner/runner.go` | `lib/flakegate/runner.rb` (`Condition`, `Tally`, `Result`, `Options`, `run`, `missing`, `stress`, `repro`, `Target`, `Budget`, `run_budget`, `check_targets`, `run_for`, `all_at`) |
 | `internal/runner/binary.go` | `lib/flakegate/workers.rb` (`Workers`, `Worker`): see "Reusing test processes" |
+| `internal/basecheck/basecheck.go` | `lib/flakegate/basecheck.rb` (`Worktree.open`, `#close`, `#check`, `Kind`, `Outcome`, `judge`): see "Base check" |
 | `internal/runner/order.go` | `lib/flakegate/order.rb` (`OrderDep`, `Order`, `find_order_deps`, `check`, `fails_with`, `run_once`, `GroupRun` for `pkgRun`): see "Order check" |
 | `internal/runner/failure.go` | `lib/flakegate/failure.rb` (`failure_lines`, `MAX_FAILURE_LINES`): see "Failure lines" |
 | `internal/runner/leak.go` | `lib/flakegate/driver/serve.rb` (`report_leaks`, `thread_stack`, `ThreadOrigin`), `Runner.run` (the `leaks` event): see "Leaks" |
@@ -96,6 +97,15 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   tests that mix `Date.today` with `Time.zone.today` fail only at some hours
   of the day, so reruns in one sitting miss them. Go has no counterpart: its
   `time` package flakes of this kind are rarer, and none was ported from it.
+- **Base check.** Go finds a failing test on base by its name; a Ruby target
+  is usually a line, which moves, so base looks it up by the framework's name
+  (`Result#name`): "Class#test_x" for Minitest, and the full description for
+  RSpec, which the RSpec driver now resolves. A Rails app does not boot from
+  a bare checkout, so `Worktree#link_local_files` links the git-ignored files
+  in `LOCAL_FILES` (Bundler's settings and gems, `config/database.yml`, keys,
+  env files) from the branch's checkout. Base runs share the branch's test
+  database; a branch that adds a migration runs base against the new schema.
+  Outcomes are keyed by location where Go keys them by "pkg name".
 - **Order check.** Go runs a package's tests together; Ruby runs the test
   files in a target's directory, with its subdirectories, as `rspec DIR` does
   (a Go package is a directory too), one framework at a time. The drivers

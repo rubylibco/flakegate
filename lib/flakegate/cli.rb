@@ -48,6 +48,8 @@ module Flakegate
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("order", :bool, true, "also run the tests in each test's directory together in shuffled orders, " \
                                         "to find tests that fail after another test (spends a quarter of -budget)")
+        fs.define("base-check", :bool, true, "rerun tests that fail on the base commit too; a test that fails as often there " \
+                                             "does not fail the run (spends up to -budget more, only when a test fails)")
         fs.define("preload", :bool, true, "load the test helpers once and fork each test's process from that; turn off if the app breaks when forked")
         fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
         fs.define("ruby", :string, "", "command that runs Ruby in the project (default \"bundle exec ruby\" with a Gemfile, else ruby)")
@@ -129,6 +131,9 @@ module Flakegate
               end
             end
           end
+          if fs.bool("base-check") && !md.base.empty? && stopped.nil?
+            stopped = check_base(stdout, base, results, budget, workers, ruby, cancel, md.on_base)
+          end
         rescue Runner::Error, Cancelled => e
           stderr.puts "flakegate: #{e.message}"
           return 2
@@ -143,12 +148,15 @@ module Flakegate
 
         code = 0
         rows = results.map do |r|
-          code = 1 if r.fails.positive? && code.zero?
+          on_base = md.on_base[r.location]
+          code = 1 if r.fails.positive? && code.zero? && (on_base.nil? || on_base.blames)
           code = 2 unless r.err.empty?
-          [r.location, r.display_name, "#{r.fails}/#{r.runs} failed", r.status, Format.verdict(r)]
+          verdict = Format.verdict(r)
+          verdict += "; #{on_base}" if on_base
+          [r.location, r.display_name, "#{r.fails}/#{r.runs} failed", r.status, verdict]
         end
         stdout.print table(rows)
-        results.each { |r| print_details(stdout, r) if r.fails.positive? || !r.err.empty? || r.leaked.positive? }
+        results.each { |r| print_details(stdout, r, md.on_base[r.location]) if r.fails.positive? || !r.err.empty? || r.leaked.positive? }
         code = 1 if md.order.any? && code.zero?
         md.order.each { |d| print_order_dep(stdout, d) }
         md.results = results
@@ -218,10 +226,52 @@ module Flakegate
         false
       end
 
-      # print_details explains a failing test: where it fails, what it printed, and how to replay it.
-      sig { params(w: T.any(IO, StringIO), r: Runner::Result).void }
-      def print_details(w, r)
+      # check_base reruns each test that failed on the merge base of base and
+      # HEAD, splitting total between them, and records in on_base, by
+      # location, whether the branch made it fail. If the base commit cannot
+      # be checked out, each failing test is recorded as unchecked, so it still
+      # fails the run. It returns why the run stopped, if it was cancelled.
+      sig do
+        params(stdout: T.any(IO, StringIO), base: String, results: T::Array[Runner::Result], total: Float, workers: Runner::Workers,
+               ruby: T.nilable(T::Array[String]), cancel: Cancel, on_base: T::Hash[String, BaseCheck::Outcome]).returns(T.nilable(String))
+      end
+      def check_base(stdout, base, results, total, workers, ruby, cancel, on_base)
+        failing = results.select { |r| r.fails.positive? && r.err.empty? }
+        return nil if failing.empty?
+
+        begin
+          wt = BaseCheck::Worktree.open(".", base, cancel: cancel)
+        rescue BaseCheck::Error => e
+          failing.each { |r| on_base[r.location] = BaseCheck::Outcome.new(kind: BaseCheck::Kind::Unchecked, commit: base, err: e.message) }
+          return nil
+        rescue Cancelled => e
+          return e.message
+        end
+        begin
+          stdout.puts "rerunning #{Format.plural(failing.size, "failing test")} on base #{wt.commit}, to see if it failed before this change\n\n"
+          deadline = Runner.now + total
+          failing.each_with_index do |r, i|
+            share = (deadline - Runner.now) / (failing.size - i)
+            o = wt.check(r, share, ruby: ruby, workers: workers, cancel: cancel)
+            return cancel.reason if cancel.reason # an interrupted check says nothing about base
+
+            on_base[r.location] = o
+          end
+        rescue Cancelled => e
+          return e.message
+        ensure
+          wt.close
+        end
+        nil
+      end
+
+      # print_details explains a failing test: where it fails, what it
+      # printed, how to replay it, and, if it was checked, whether it failed
+      # before this change.
+      sig { params(w: T.any(IO, StringIO), r: Runner::Result, on_base: T.nilable(BaseCheck::Outcome)).void }
+      def print_details(w, r, on_base = nil)
         w.puts "\n#{r.display_name} #{r.status}"
+        w.puts "  compared with base: #{on_base}" if on_base
         unless r.err.empty?
           w.puts "  could not finish running it:"
           r.err.strip.lines.each { |l| w.puts "    #{l.chomp}" }
