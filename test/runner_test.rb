@@ -77,13 +77,15 @@ class RunnerTest < Minitest::Test
   # A thread left running is reported with where it waits and who started
   # it; one that is still finishing, or that the test waits for, is not.
   def test_run_reports_leaked_threads
-    want = { "test_leaks" => 5, "test_finishes_late" => 0, "test_clean" => 0 }
+    # Threads are counted from a test's second run in its process, so a
+    # thread a library starts on first use and keeps is not a leak.
+    want = { "test_leaks" => 4, "test_finishes_late" => 0, "test_starts_pool" => 0, "test_uses_named_pool" => 0, "test_clean" => 0 }
     want.each do |test, leaked|
       r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: LEAKY, tests: [test], count: 5, leaks: true)).first)
       assert_equal [leaked, "stable"], [r.leaked, r.status], test
       next if leaked.zero?
 
-      assert_equal 5, r.leak_runs
+      assert_equal 4, r.leak_runs
       leak = r.leak.join("\n")
       assert_match "is waiting", leak
       assert_match(/started by:\n.*leaky_test.rb:18:in .*start_worker/, leak)

@@ -35,6 +35,9 @@ class DiagnoseTest < Minitest::Test
     ["too few runs to tell", { passes: 3, fails: 2, failure: "expected 1, got 2", tallies: [[ALONE, false, 1, 0], [FILE, false, 2, 2]] }, "unknown", ""],
     ["leaked thread", { passes: 18, fails: 2, failure: "expected 3, got 4", leaked: 20, leak_runs: 20 },
      "leaked thread", "it leaves threads running after it ends (20 after 20 runs)"],
+    # The failure's message outranks a leaked thread, which stays as evidence.
+    ["duplicate row and a leak", { passes: 9, fails: 1, failure: "Validation failed: Number has already been taken", leaked: 1, leak_runs: 1 },
+     "shared state or test order", "has already been taken\"; it leaves threads running after it ends (1 after 1 runs)"],
     ["duplicate row", { passes: 9, fails: 1, failure: "ActiveRecord::RecordInvalid: Validation failed: Email has already been taken" },
      "shared state or test order", "has already been taken"],
     ["no pattern", { passes: 18, fails: 2, failure: "expected 3, got 4", tallies: [[ALONE, false, 9, 1], [FILE, false, 9, 1]] }, "unknown", ""],
