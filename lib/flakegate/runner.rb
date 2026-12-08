@@ -207,9 +207,6 @@ module Flakegate
     # test stops, so the report can say which conditions it fails under.
     MIN_RUNS_PER_CONDITION = 20
 
-    # MAX_FAILURE_LINES caps how much of a failed run's output is kept.
-    MAX_FAILURE_LINES = 8
-
     # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
     MAX_LEAK_LINES = 12
 
@@ -269,7 +266,7 @@ module Flakegate
           when "fail"
             r.fails += 1
             if r.first_failure.nil?
-              r.first_failure = Array(ev["output"]).map(&:to_s).first(MAX_FAILURE_LINES)
+              r.first_failure = failure_lines(Array(ev["output"]).map(&:to_s), MAX_FAILURE_LINES)
               r.repro = repro(opts, r, ev["seed"]&.to_s)
             end
           end
