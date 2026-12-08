@@ -89,6 +89,13 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   the failure says is direct evidence, and a test can leak and still fail for
   another reason. Go's `explain` still checks `leaked` first; carry this over
   to Go, then drop this note.
+- **Time zone condition (Ruby only).** `Condition#tz` (`alone,tz`, on by
+  default, `-tz=false` to turn off) runs the test with `TZ` set to a zone
+  whose date differs from UTC's at that moment (`Runner.other_date_zone`),
+  and `diagnose` names "time zone or date" when it fails more there. Rails
+  tests that mix `Date.today` with `Time.zone.today` fail only at some hours
+  of the day, so reruns in one sitting miss them. Go has no counterpart: its
+  `time` package flakes of this kind are rarer, and none was ported from it.
 - **Order check.** Go runs a package's tests together; Ruby runs the test
   files in a target's directory, with its subdirectories, as `rspec DIR` does
   (a Go package is a directory too), one framework at a time. The drivers

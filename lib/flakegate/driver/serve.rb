@@ -16,6 +16,7 @@ module Flakegate
   #   {"op":"list","tests":["12"]}                        find the tests
   #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
+  #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
   #
   # Events are JSON lines in $FLAKEGATE_EVENTS, and every command ends with done:
@@ -111,6 +112,8 @@ module Flakegate
       # A library starts some threads on first use and keeps them (a pool, a
       # reaper): those are running after the tests' first run in this process,
       # so threads are counted from then, and a leak is one a later run adds.
+      tz_was = ENV["TZ"]
+      ENV["TZ"] = cmd["tz"] if cmd["tz"] # Ruby resets its time zone when TZ changes
       before = [] # threads running when counting starts
       before.concat(Thread.list) if cmd["leaks"] && @ran[wanted.keys.sort]
       leak_runs = 0
@@ -133,6 +136,7 @@ module Flakegate
         end
         @ran[wanted.keys.sort] = true
       end
+      ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
       report_leaks(events, before, leak_runs) if leak_runs.positive?

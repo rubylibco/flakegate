@@ -20,8 +20,9 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    loads each test file once and reruns the test inside the same process, so
    fast tests get hundreds of runs even in a Rails app, and slow ones fewer.
    It switches between the test alone, the test with the rest of its file in a
-   random order, and the test alone while every CPU is kept busy, because
-   leftover state and a busy machine bring out flaky tests much sooner.
+   random order, the test alone while every CPU is kept busy, and the test
+   alone in a time zone whose date differs from UTC's, because leftover state,
+   a busy machine and the hour of the day bring out flaky tests much sooner.
 3. **Reports the result.** A test that never failed gets an honest bound, like
    "fails <0.3% of runs". A flaky test gets its likely cause, its error
    message and a command to reproduce it.
@@ -75,6 +76,7 @@ Common options:
 | `-budget 2m` | How long to spend running tests |
 | `-leaks=false` | Don't report threads tests leave running |
 | `-order=false` | Don't look for tests that fail after another test |
+| `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
 | `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
 | `-ruby "bin/rails runner"` | How to run Ruby in your project, if not `bundle exec ruby` |

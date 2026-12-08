@@ -42,8 +42,9 @@ module Flakegate
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress or ,tz")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
+        fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("order", :bool, true, "also run the tests in each test's directory together in shuffled orders, " \
                                         "to find tests that fail after another test (spends a quarter of -budget)")
@@ -117,7 +118,7 @@ module Flakegate
           else
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
-              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress")), ruby: ruby,
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks")
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
@@ -195,11 +196,13 @@ module Flakegate
 
       # conditions are the settings budget runs rotate through: the test alone,
       # the test with the rest of its file in a random order, and optionally
-      # the test alone while every CPU is kept busy.
-      sig { params(stress: T::Boolean).returns(T::Array[Runner::Condition]) }
-      def conditions(stress)
+      # the test alone while every CPU is kept busy, and alone in a time zone
+      # whose date differs from UTC's.
+      sig { params(stress: T::Boolean, tz: T::Boolean).returns(T::Array[Runner::Condition]) }
+      def conditions(stress, tz = true)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs
       end
 
