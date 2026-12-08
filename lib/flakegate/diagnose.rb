@@ -122,6 +122,16 @@ module Flakegate
         end
       end
 
+      # worse reports whether a fails clearly more often than b: at least twice
+      # the rate, and so much more that if b really failed as often as a, seeing
+      # b's few failures would have a chance under 5% (a one-sided binomial test).
+      sig { params(a: Count, b: Count).returns(T::Boolean) }
+      def worse(a, b)
+        return false if a.fails < 2 || b.runs.zero? || a.rate < 2 * b.rate
+
+        binom_cdf(b.fails, b.runs, a.rate) < 0.05
+      end
+
       private
 
       # compare looks for failures concentrated in some conditions: only with the
@@ -163,16 +173,6 @@ module Flakegate
         [with_file_only, alone_only, worse_under_stress, worse_in_other_zone]
       end
 
-      # worse reports whether a fails clearly more often than b: at least twice
-      # the rate, and so much more that if b really failed as often as a, seeing
-      # b's few failures would have a chance under 5% (a one-sided binomial test).
-      sig { params(a: Count, b: Count).returns(T::Boolean) }
-      def worse(a, b)
-        return false if a.fails < 2 || b.runs.zero? || a.rate < 2 * b.rate
-
-        binom_cdf(b.fails, b.runs, a.rate) < 0.05
-      end
-
       # binom_cdf is the chance of k or fewer successes in n trials with success chance p.
       sig { params(k: Integer, n: Integer, p: Float).returns(Float) }
       def binom_cdf(k, n, p)
@@ -200,10 +200,10 @@ module Flakegate
       sig { returns(Integer) }
       attr_reader :passes, :fails
 
-      sig { void }
-      def initialize
-        @passes = T.let(0, Integer)
-        @fails = T.let(0, Integer)
+      sig { params(passes: Integer, fails: Integer).void }
+      def initialize(passes: 0, fails: 0)
+        @passes = T.let(passes, Integer)
+        @fails = T.let(fails, Integer)
       end
 
       sig { params(t: Runner::Tally).void }

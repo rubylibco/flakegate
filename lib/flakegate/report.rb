@@ -16,6 +16,7 @@ module Flakegate
     prop :reasons, T::Hash[String, String], default: {} # location -> why the test was picked
     prop :results, T::Array[Runner::Result], default: []
     prop :order, T::Array[Runner::OrderDep], default: [] # tests that fail after another test
+    prop :on_base, T::Hash[String, BaseCheck::Outcome], default: {} # location -> the failing test rerun on the base commit
     prop :elapsed, Float, default: 0.0 # seconds
     prop :stopped, String, default: "" # why the run ended before every test was checked; empty if it did not
 
@@ -28,10 +29,12 @@ module Flakegate
         return b
       end
 
-      bad = results.count { |r| r.fails.positive? }
+      already = results.count { |r| r.fails.positive? && on_base[r.location]&.blames == false }
+      bad = results.count { |r| r.fails.positive? } - already
       skipped = results.count { |r| r.status == "skipped" }
       errored = results.count { |r| r.status == "error" }
       notes = []
+      notes << "#{already} more failed as often before this change" if already.positive?
       notes << "#{errored} could not be run" if errored.positive?
       notes << "#{skipped} skipped" if skipped.positive?
       leaking = results.count { |r| r.leaked.positive? }
@@ -52,6 +55,8 @@ module Flakegate
              "### Flake check: #{Format.plural(results.size, "test")}#{order_note}#{note}\n\n"
            elsif bad.positive?
              "### Flake check: #{bad} of #{Format.plural(results.size, "test")} failed at least once#{order_note}#{note}\n\n"
+           elsif already.positive?
+             "### Flake check: #{Format.plural(results.size, "test")}, none made flaky by this change#{note}\n\n"
            elsif !note.empty?
              "### Flake check: #{Format.plural(results.size, "test")}, none failed#{note}\n\n"
            else
@@ -67,10 +72,12 @@ module Flakegate
            end
       sorted_bad(results).each do |r|
         result = cell("#{r.status}: #{Format.verdict(r)}")
-        result = "**#{result}**" if r.fails.positive? || !r.err.empty?
+        checked = on_base[r.location]
+        result = "**#{result}**" if (r.fails.positive? && (checked.nil? || checked.blames)) || !r.err.empty?
         if r.fails.positive?
           d = Diagnose.explain(r)
           result += ", likely #{d.cause}" if d && d.cause != "unknown"
+          result += "; #{cell(checked.to_s)}" if checked
         end
         cells = ["`#{cell(r.display_name)}`", "`#{r.location}`"]
         cells << cell(reasons.fetch(r.location, "")) if with_why
@@ -83,6 +90,7 @@ module Flakegate
 
         what = r.repro.empty? ? "details" : "details and reproduce command"
         b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: #{what}</summary>\n\n"
+        b << "**Compared with base:** #{cell(on_base[r.location].to_s)}.\n\n" if on_base[r.location]
         b << "Could not finish running it:\n\n```text\n#{r.err.strip}\n```\n\n" unless r.err.empty?
         d = Diagnose.explain(r)
         if d

@@ -122,6 +122,17 @@ class RunnerTest < Minitest::Test
     end
   end
 
+  # A worker lists a test it has listed before, as the base check lists a
+  # test and then run_budget checks it again on the same worker.
+  def test_missing_twice_on_one_worker
+    workers = Runner::Workers.new
+    2.times do |i|
+      assert_empty Runner.missing(ROOT, FLAKY, ["test_stable"], workers: workers), "listing #{i + 1}"
+    end
+  ensure
+    workers&.close
+  end
+
   def test_split_location
     assert_equal ["spec/a_spec.rb", "12"], Runner.split_location("spec/a_spec.rb:12")
     assert_equal ["test/a_test.rb", "A::BTest#test_x"], Runner.split_location("test/a_test.rb:A::BTest#test_x")
