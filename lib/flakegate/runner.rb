@@ -90,7 +90,7 @@ module Flakegate
       # Threads the test left running after it ended, from the call that left
       # the most. Zero when it left none or was not checked.
       prop :leaked, Integer, default: 0
-      prop :leak_runs, Integer, default: 0 # runs of the test in that call: leaked close to it means every run leaks
+      prop :leak_runs, Integer, default: 0 # runs that could leak in that call (not the first in its process): leaked close to it means every run leaks
       prop :leak, T::Array[String], default: [] # where the first thread left running in that call is, and who started it
 
       # display_name is the test's name, or its location until the framework named it.
@@ -176,7 +176,7 @@ module Flakegate
       const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
       const :cancel, T.nilable(Cancel)
       const :workers, T.nilable(Workers) # keep the test process for later calls; nil means one process per call
-      const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone
+      const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone, from its second run
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -281,7 +281,7 @@ module Flakegate
           r.tallies = [Tally.new(condition: cond, passes: r.passes, fails: r.fails)]
           if leaks && leaks["count"].to_i.positive?
             r.leaked = leaks["count"].to_i
-            r.leak_runs = r.runs + r.skips
+            r.leak_runs = leaks["runs"].to_i # threads are counted from the test's second run in its process
             r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
           end
           r

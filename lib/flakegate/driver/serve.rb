@@ -25,7 +25,7 @@ module Flakegate
   #   {"event":"fail","test":"12","seed":4242,"output":["spec/order_spec.rb:14: expected 3, got 2"]}
   #   {"event":"skip","test":"12"}
   #   {"event":"timing","seconds":1.25}
-  #   {"event":"leaks","count":2,"stack":["thread ... is sleeping", ...]}
+  #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
   #   {"event":"done"}
   #   {"event":"error","message":"loading spec/order_spec.rb: NameError: ..."}
   module Driver
@@ -86,7 +86,12 @@ module Flakegate
       tests.each { |t| (resolved[t] || []).each { |k| (wanted[k] ||= []) << t } }
       return if wanted.empty?
 
-      before = cmd["leaks"] ? Thread.list : nil
+      # A library starts some threads on first use and keeps them (a pool, a
+      # reaper): those are running after the tests' first run in this process,
+      # so threads are counted from then, and a leak is one a later run adds.
+      before = [] # threads running when counting starts
+      before.concat(Thread.list) if cmd["leaks"] && @ran[wanted.keys.sort]
+      leak_runs = 0
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
       cmd.fetch("count").times do |i|
@@ -99,20 +104,36 @@ module Flakegate
             events.emit(ev)
           end
         end
+        if !before.empty?
+          leak_runs += 1
+        elsif cmd["leaks"]
+          before.concat(Thread.list)
+        end
+        @ran[wanted.keys.sort] = true
       end
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
-      report_leaks(events, before) if before
+      report_leaks(events, before, leak_runs) if leak_runs.positive?
     end
+    @ran = {} # tests (by keys) run in this process: threads they start first time may be a library's
 
-    # IGNORED_THREADS are threads Ruby and common gems start once, on first
-    # use, and keep: started by a test, they are not its leak.
-    IGNORED_THREADS = ["Timeout stdlib thread", "connection_pool.reaper"].freeze
+    # IGNORED_THREADS are the name prefixes of threads Ruby and common gems
+    # start once, on first use, and keep: started by a test, they are not its
+    # leak. Most are also left out by counting threads from a test's second
+    # run, but a test run once in its process has no second run.
+    IGNORED_THREADS = [
+      "Timeout stdlib thread", "connection_pool.reaper",
+      "io-worker-", "fast-worker-", # concurrent-ruby's global executors
+      "AR Pool Reaper", # ActiveRecord's connection pool reaper
+    ].freeze
 
     # report_leaks reports the threads started since before that are still
-    # running, after giving those that are finishing about a second.
-    def self.report_leaks(events, before)
-      running = lambda { (Thread.list - before).select { |t| t.alive? && !IGNORED_THREADS.include?(t.name.to_s) } }
+    # running, after giving those that are finishing about a second. runs is
+    # how many runs started them.
+    def self.report_leaks(events, before, runs)
+      running = lambda do
+        (Thread.list - before).select { |t| t.alive? && !t.name.to_s.start_with?(*IGNORED_THREADS) }
+      end
       leaked = running.call
       wait = 0.001
       until leaked.empty? || wait > 0.512
@@ -120,7 +141,7 @@ module Flakegate
         wait *= 2
         leaked = running.call
       end
-      events.emit("event" => "leaks", "count" => leaked.size, "stack" => leaked.first ? thread_stack(leaked.first) : [])
+      events.emit("event" => "leaks", "count" => leaked.size, "runs" => runs, "stack" => leaked.first ? thread_stack(leaked.first) : [])
     end
 
     # thread_stack describes a thread: where it is now and where it was started.

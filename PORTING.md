@@ -75,9 +75,18 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   checked, so there is no `LeakSkip`/`leakSkips`. `Result#leak` is
   "thread is waiting, at: ... started by: ..." where Go has a goroutine stack,
   and threads Ruby and common gems start once and keep (the `Timeout` thread)
-  are ignored as Go ignores the runtime's. Waiting for threads to finish costs
-  up to a second a round, so `run_for` stops checking a test once it has seen
-  it leak.
+  are ignored, matched by name prefix, as Go ignores the runtime's. Waiting for
+  threads to finish costs up to a second a round, so `run_for` stops checking
+  a test once it has seen it leak. Unlike Go, threads are counted from a
+  test's second run in its process (`leak_runs` counts the runs after that):
+  libraries start pools on first use (concurrent-ruby's executors, which Rails
+  uses) and keep them, and counted from the first run every test that touched
+  one was reported as leaking it.
+- **A failure that mentions shared state outranks a leak.** `explain` checks
+  `ORDER_WORDS` before a leaked thread, and keeps the leak as evidence: what
+  the failure says is direct evidence, and a test can leak and still fail for
+  another reason. Go's `explain` still checks `leaked` first; carry this over
+  to Go, then drop this note.
 - **Subtests.** Go's `Test/Sub` (`target`, `hasSubtest`, `runEach`, the
   per-level `RunPattern`) is already covered: a line in a nested RSpec group or
   an RSpec id names the one example, so nothing was ported.

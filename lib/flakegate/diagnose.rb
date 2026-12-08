@@ -78,17 +78,19 @@ module Flakegate
             advice: "the test is sensitive to how fast the machine is; look for sleeps, timers, threads and fixed deadlines",
             evidence: cond
           )
+        elsif (m = ORDER_WORDS.match(text))
+          # What the failure says outranks a leak: a test can leak a thread and
+          # still fail for another reason, so the leak stays as evidence.
+          Diagnosis.new(
+            cause: "shared state or test order",
+            advice: "the test may depend on state left by another test; reset shared state in setup or teardown (before or after)",
+            evidence: ["the failure mentions #{quote(T.must(m[0]))}", *cond]
+          )
         elsif leaked
           Diagnosis.new(
             cause: "leaked thread",
             advice: "a thread from this run or an earlier one is still running and can interfere; stop every thread the test starts before it returns",
             evidence: cond
-          )
-        elsif (m = ORDER_WORDS.match(text))
-          Diagnosis.new(
-            cause: "shared state or test order",
-            advice: "the test may depend on state left by another test; reset shared state in setup or teardown (before or after)",
-            evidence: ["the failure mentions #{quote(T.must(m[0]))}"]
           )
         else
           Diagnosis.new(
