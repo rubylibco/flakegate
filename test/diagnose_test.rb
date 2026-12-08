@@ -9,8 +9,8 @@ class DiagnoseTest < Minitest::Test
   ALONE = Runner::Scope::Alone
   FILE = Runner::Scope::WithFile
 
-  def tally(scope, stress, passes, fails)
-    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress), passes: passes, fails: fails)
+  def tally(scope, stress, passes, fails, tz = false)
+    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress, tz: tz), passes: passes, fails: fails)
   end
 
   def result(passes:, fails:, failure:, tallies: [], leaked: 0, leak_runs: 0)
@@ -22,6 +22,10 @@ class DiagnoseTest < Minitest::Test
     ["timeout message", { passes: 9, fails: 1, failure: "a_test.rb:22: worker did not finish within 10ms" }, "async wait", '"did not finish"'],
     ["Timeout::Error", { passes: 9, fails: 1, failure: "Timeout::Error: execution expired" }, "async wait", "\"Timeout\""],
     ["Capybara wait", { passes: 9, fails: 1, failure: "Capybara::ElementNotFound: Unable to find css \".done\"" }, "async wait", "Unable to find css"],
+    ["out of local ports", { passes: 10, fails: 622, failure: "spec/client_spec.rb:59: Errno::EADDRNOTAVAIL: Can't assign requested address - connect(2) for 127.0.0.1:55454" },
+     "out of ports or file handles", '"EADDRNOTAVAIL"'],
+    ["out of local ports, message only", { passes: 9, fails: 1, failure: "connect(2): cannot assign requested address" }, "out of ports or file handles", "cannot assign"],
+    ["out of file handles", { passes: 9, fails: 1, failure: "Errno::EMFILE: Too many open files @ rb_sysopen - /tmp/x" }, "out of ports or file handles", "EMFILE"],
     ["port in use", { passes: 9, fails: 1, failure: "Errno::EADDRINUSE: Address already in use - bind(2) for 0.0.0.0:8080" }, "network or port", "EADDRINUSE"],
     ["only with its file", { passes: 46, fails: 4, failure: "expected 1, got 2", tallies: [[ALONE, false, 25, 0], [FILE, false, 21, 4]] },
      "test order", "fails only with the rest of its file (4/25) and never alone (0/25)"],
@@ -32,6 +36,13 @@ class DiagnoseTest < Minitest::Test
     # Stress runs alone, so a failure only under stress must not read as test order.
     ["only under stress", { passes: 14, fails: 3, failure: "expected 1, got 2", tallies: [[ALONE, false, 7, 0], [FILE, false, 7, 0], [ALONE, true, 0, 3]] },
      "timing", "fails more while the CPUs are busy (3/3 vs 0/14)"],
+    ["only in another time zone", { passes: 40, fails: 20, failure: "expected: Mon, 07 Dec 2026\n     got: Tue, 08 Dec 2026",
+                                    tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 0, 20, true]] },
+     "time zone or date", "fails more when today's date differs from UTC's (20/20 vs 0/40)"],
+    # A time zone run is not an alone run: it must not read as failing only alone.
+    ["tz runs are not alone runs", { passes: 40, fails: 3, failure: "expected 1, got 2",
+                                     tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 0, 3, true]] },
+     "time zone or date", "(3/3 vs 0/40)"],
     ["too few runs to tell", { passes: 3, fails: 2, failure: "expected 1, got 2", tallies: [[ALONE, false, 1, 0], [FILE, false, 2, 2]] }, "unknown", ""],
     ["leaked thread", { passes: 18, fails: 2, failure: "expected 3, got 4", leaked: 20, leak_runs: 20 },
      "leaked thread", "it leaves threads running after it ends (20 after 20 runs)"],

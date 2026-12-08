@@ -15,6 +15,7 @@ module Flakegate
     prop :count, Integer, default: 0 # fixed runs per test; 0 when the budget was used
     prop :reasons, T::Hash[String, String], default: {} # location -> why the test was picked
     prop :results, T::Array[Runner::Result], default: []
+    prop :order, T::Array[Runner::OrderDep], default: [] # tests that fail after another test
     prop :elapsed, Float, default: 0.0 # seconds
     prop :stopped, String, default: "" # why the run ended before every test was checked; empty if it did not
 
@@ -40,8 +41,17 @@ module Flakegate
         notes << "#{leaking} leave threads running"
       end
       note = notes.empty? ? "" : " (#{notes.join(", ")})"
-      b << if bad.positive?
-             "### Flake check: #{bad} of #{Format.plural(results.size, "test")} failed at least once#{note}\n\n"
+      order_note = if order.size == 1
+                     ", 1 fails after another test"
+                   elsif order.size > 1
+                     ", #{order.size} fail after other tests"
+                   else
+                     ""
+                   end
+      b << if order.any? && bad.zero?
+             "### Flake check: #{Format.plural(results.size, "test")}#{order_note}#{note}\n\n"
+           elsif bad.positive?
+             "### Flake check: #{bad} of #{Format.plural(results.size, "test")} failed at least once#{order_note}#{note}\n\n"
            elsif !note.empty?
              "### Flake check: #{Format.plural(results.size, "test")}, none failed#{note}\n\n"
            else
@@ -99,6 +109,20 @@ module Flakegate
         b << "</details>\n"
       end
 
+      if order.any?
+        b << "\n#### Tests that fail after another test\n\nEach passes on its own, and fails when run in the same process after the other test.\n"
+        order.each do |d|
+          b << "\n<details><summary><code>#{html(Format.order_title(d))}</code> (<code>#{html(d.group)}</code>)</summary>\n\n"
+          b << "What to check: #{cell(Format.order_advice(d))}.\n\n"
+          if d.failure.any?
+            b << "Failure:\n\n```text\n"
+            d.failure.each { |l| b << "#{l.strip}\n" }
+            b << "```\n\n"
+          end
+          b << "Reproduce:\n\n```sh\n#{d.repro}\n```\n\n</details>\n"
+        end
+      end
+
       how = count.positive? ? "#{count} runs per test" : "budget #{Format.duration(budget)}"
       b << "\n<sub>#{how}, took #{Format.duration(elapsed.round)}"
       b << ", tests affected since `#{base}`" unless base.empty?
@@ -135,6 +159,31 @@ module Flakegate
 
     class << self
       extend T::Sig
+
+      # order_title says which test fails after which, e.g. "Order totals (spec/a_spec.rb:9) fails after Cart (spec/b_spec.rb:4)".
+      sig { params(d: Runner::OrderDep).returns(String) }
+      def order_title(d)
+        victim = "#{d.victim.name} (#{d.victim.location})"
+        return "#{victim} fails after some other tests in #{d.group}" unless d.polluter
+
+        polluter = T.must(d.polluter)
+        "#{victim} fails after #{polluter.name} (#{polluter.location})"
+      end
+
+      # order_advice says how to fix an order-dependent test.
+      sig { params(d: Runner::OrderDep).returns(String) }
+      def order_advice(d)
+        state = "(a global, class attribute, cache, env var, stub or database row)"
+        victim = d.victim.name
+        unless d.polluter
+          return "a test that runs before it leaves state behind #{state} that it depends on; " \
+                 "restore that state in an after hook, or have #{victim} set up its own"
+        end
+
+        polluter = T.must(d.polluter).name
+        "#{polluter} leaves state behind #{state} that #{victim} depends on; restore it in an after hook in #{polluter}, " \
+          "or have #{victim} set up its own"
+      end
 
       # verdict says what the runs show about how often the test fails, and
       # whether it leaves threads running.

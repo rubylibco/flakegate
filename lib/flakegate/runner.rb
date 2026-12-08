@@ -34,31 +34,36 @@ module Flakegate
       const :scope, Scope, default: Scope::Alone
       # Keep every CPU busy while the test runs, so timing bugs show up (as in Shaker, ICSME 2020).
       const :stress, T::Boolean, default: false
+      # Set the local time zone to one whose date differs from UTC's (see
+      # Runner.other_date_zone), so a test that mixes the local date with UTC
+      # or the app's zone fails now, not only at some hours of the day. A
+      # Ruby-only condition: Go's flakegate has no counterpart.
+      const :tz, T::Boolean, default: false
 
       sig { returns(String) }
-      def to_s
-        stress ? "#{scope.serialize},stress" : scope.serialize
-      end
+      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz)].compact.join(",")
 
       sig { params(other: T.untyped).returns(T::Boolean) }
       def ==(other)
         return false unless other.is_a?(Condition)
 
-        other.scope == scope && other.stress == stress
+        other.scope == scope && other.stress == stress && other.tz == tz
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress].hash
+      def hash = [scope, stress, tz].hash
 
-      # parse reads a condition as to_s writes it, e.g. "alone" or "file,stress".
+      # parse reads a condition as to_s writes it, e.g. "alone", "file,stress" or "alone,tz".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress" if scope.nil? || (rest - ["stress"]).any?
+        if scope.nil? || (rest - %w[stress tz]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress or ,tz"
+        end
 
-        new(scope: scope, stress: rest.include?("stress"))
+        new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"))
       end
     end
 
@@ -207,9 +212,6 @@ module Flakegate
     # test stops, so the report can say which conditions it fails under.
     MIN_RUNS_PER_CONDITION = 20
 
-    # MAX_FAILURE_LINES caps how much of a failed run's output is kept.
-    MAX_FAILURE_LINES = 8
-
     # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
     MAX_LEAK_LINES = 12
 
@@ -251,6 +253,7 @@ module Flakegate
         # Run with its file or with other tests, a thread left running could be
         # any test's, so leaks are checked only for one test run alone.
         command["leaks"] = true if opts.leaks && cond.scope == Scope::Alone && opts.tests.size == 1
+        command["tz"] = other_date_zone if cond.tz
         out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
         seconds = out.events.select { |ev| ev["event"] == "timing" }.sum(0.0) { |ev| ev["seconds"].to_f }
@@ -269,7 +272,7 @@ module Flakegate
           when "fail"
             r.fails += 1
             if r.first_failure.nil?
-              r.first_failure = Array(ev["output"]).map(&:to_s).first(MAX_FAILURE_LINES)
+              r.first_failure = failure_lines(Array(ev["output"]).map(&:to_s), MAX_FAILURE_LINES)
               r.repro = repro(opts, r, ev["seed"]&.to_s)
             end
           end
@@ -331,6 +334,12 @@ module Flakegate
           pids.each { |pid| Process.wait(pid) rescue nil } # rubocop:disable Style/RescueModifier
         end
       end
+
+      # other_date_zone is a time zone whose date differs from UTC's at time
+      # at: 12 hours behind before noon UTC, 14 hours ahead from noon. (POSIX
+      # Etc zones count the other way round: Etc/GMT+12 is UTC-12.)
+      sig { params(at: Time).returns(String) }
+      def other_date_zone(at = Time.now.utc) = at.utc.hour < 12 ? "Etc/GMT+12" : "Etc/GMT-14"
 
       # cpus is the number of CPUs to keep busy under stress.
       sig { returns(Integer) }
@@ -520,7 +529,7 @@ module Flakegate
                     ["#{bundle}ruby -Itest #{opts.file}", "--seed #{seed}"]
                   end
                 else
-                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress)]
+                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress || cond.tz)]
                 end
         parts.unshift("flakegate stress --") if cond.stress && cond.scope == Scope::WithFile
         parts.join(" ")

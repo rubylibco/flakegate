@@ -5,24 +5,28 @@
 #
 #   ruby minitest.rb '{"file":"test/order_test.rb","scope":"alone"}'
 #
+# or, to run every test file in a directory together, with "scope":"order"
+# and the directory as "file".
+#
 # Tests are named by the line of their `def test_...` or `test "..." do`, by
 # method name ("test_total"), or by class and name ("OrderTest#test_total"). A
 # line names every test defined on it, as define_method in a loop defines them.
 
 require_relative "serve"
 
-# MinitestAdapter loads one test file and runs its tests for Flakegate::Driver.serve.
+# MinitestAdapter runs the tests of one test file, or of every test file in a
+# directory, for Flakegate::Driver.serve.
 class FlakegateMinitestAdapter
   def initialize(file, scope)
-    @file = File.expand_path(file)
+    @files = FlakegateMinitest.files(file, scope).map { |f| File.expand_path(f) }
     @scope = scope
-    # The tests defined in the file, in order: [class, method name, line].
+    # The tests defined in the files, in order: [class, method name, line].
     @defined = Minitest::Runnable.runnables.flat_map do |klass|
       next [] unless klass.respond_to?(:methods_matching)
 
       klass.methods_matching(/\Atest_/).map do |m|
         path, line = klass.instance_method(m).source_location
-        [klass, m, line] if path && File.expand_path(path) == @file
+        [klass, m, line] if path && @files.include?(File.expand_path(path))
       end.compact
     end
     @defined.sort_by! { |klass, m, line| [line, klass.name.to_s, m] }
@@ -57,19 +61,7 @@ class FlakegateMinitestAdapter
   def run_once(keys, seed)
     Minitest.seed = seed if Minitest.respond_to?(:seed=) # older Minitest has no seed to set
     if @scope == "file"
-      # The order `ruby FILE --seed SEED` runs the file's tests in, as Minitest.run_all_suites picks it.
-      suites = Minitest::Runnable.runnables.shuffle
-      parallel, serial = suites.partition { |s| s.respond_to?(:run_order) && s.run_order == :parallel }
-      (serial + parallel).each do |klass|
-        next unless klass.respond_to?(:runnable_methods)
-
-        klass.runnable_methods.each do |m|
-          path, = klass.instance_method(m).source_location
-          next unless path && File.expand_path(path) == @file
-
-          yield "#{klass.name}##{m}", *outcome(klass.new(m).run)
-        end
-      end
+      shuffled { |klass, m, _| yield "#{klass.name}##{m}", *outcome(klass.new(m).run) }
     else
       keys.each do |key|
         klass, m = @by_key.fetch(key)
@@ -78,7 +70,36 @@ class FlakegateMinitestAdapter
     end
   end
 
+  # run_shuffled runs the tests in the directory it was started for, or just
+  # those keys names, in the order Minitest would run the files with that seed.
+  def run_shuffled(keys, seed)
+    Minitest.seed = seed if Minitest.respond_to?(:seed=)
+    shuffled do |klass, m, path, line|
+      key = "#{klass.name}##{m}"
+      next unless keys.empty? || keys.include?(key)
+
+      yield key, [path.delete_prefix("#{Dir.pwd}/"), line], key, *outcome(klass.new(m).run)
+    end
+  end
+
   private
+
+  # shuffled yields the tests in the files in the order `ruby FILE --seed SEED`
+  # runs them, as Minitest.run_all_suites picks it after srand(SEED).
+  def shuffled
+    suites = Minitest::Runnable.runnables.shuffle
+    parallel, serial = suites.partition { |s| s.respond_to?(:run_order) && s.run_order == :parallel }
+    (serial + parallel).each do |klass|
+      next unless klass.respond_to?(:runnable_methods)
+
+      klass.runnable_methods.each do |m|
+        path, line = klass.instance_method(m).source_location
+        next unless path && @files.include?(File.expand_path(path))
+
+        yield klass, m, File.expand_path(path), line
+      end
+    end
+  end
 
   def outcome(result)
     return [:skip, nil] if result.skipped?
@@ -110,12 +131,18 @@ module FlakegateMinitest
     require "test_helper" if File.exist?("test/test_helper.rb")
   end
 
-  # start loads file and serves commands for it until stdin closes.
+  # files are the test files to load: file, or for the "order" scope every
+  # test file under the directory file names.
+  def self.files(file, scope)
+    scope == "order" ? Dir.glob(File.join(file, "**", "*_test.rb")).sort : [file]
+  end
+
+  # start loads file (or the directory's files) and serves commands for it until stdin closes.
   def self.start(file, scope, events)
-    begin
-      load File.expand_path(file)
+    files(file, scope).each do |f|
+      load File.expand_path(f)
     rescue Exception => e # rubocop:disable Lint/RescueException
-      events.error("loading #{file}: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}")
+      events.error("loading #{f}: #{e.class}: #{e.message}\n#{Array(e.backtrace).first(5).join("\n")}")
       exit 3
     end
     Flakegate::Driver.serve(FlakegateMinitestAdapter.new(file, scope), events)

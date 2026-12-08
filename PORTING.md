@@ -4,7 +4,7 @@ This is a port of [golibco/flakegate](https://github.com/golibco/flakegate).
 It follows the Go code file for file and function for function, so a change
 to the Go version can be carried over by reading its diff.
 
-**Ported up to Go commit:** `38c9f4e` (Merge pull request #20 from golibco/rerun-subtests)
+**Ported up to Go commit:** `8091461` (Merge pull request #24 from golibco/release-v0.4.0)
 
 ## Syncing a Go change
 
@@ -22,11 +22,13 @@ it applies at all, and note the decision here.
 
 | Go | Ruby |
 | --- | --- |
-| `main.go` | `lib/flakegate/cli.rb` (`run`, `run_stress`, `conditions`, `print_details`, `run_count`), `lib/flakegate/report.rb` (`Format.verdict`, `percent`, `plural`), `exe/flakegate` |
+| `main.go` | `lib/flakegate/cli.rb` (`run`, `run_stress`, `conditions`, `print_details`, `run_count`, `find_order_deps`, `print_order_dep`), `lib/flakegate/report.rb` (`Format.verdict`, `percent`, `plural`), `exe/flakegate` |
 | `report.go` | `lib/flakegate/report.rb` (`MdReport`, `MD_MARKER`, `sorted_bad`, `cell`) |
 | `internal/changes/changes.go` | `lib/flakegate/changes.rb` (`find`, `parse_diff`, `Graph`, `affected_tests`) |
 | `internal/runner/runner.go` | `lib/flakegate/runner.rb` (`Condition`, `Tally`, `Result`, `Options`, `run`, `missing`, `stress`, `repro`, `Target`, `Budget`, `run_budget`, `check_targets`, `run_for`, `all_at`) |
 | `internal/runner/binary.go` | `lib/flakegate/workers.rb` (`Workers`, `Worker`): see "Reusing test processes" |
+| `internal/runner/order.go` | `lib/flakegate/order.rb` (`OrderDep`, `Order`, `find_order_deps`, `check`, `fails_with`, `run_once`, `GroupRun` for `pkgRun`): see "Order check" |
+| `internal/runner/failure.go` | `lib/flakegate/failure.rb` (`failure_lines`, `MAX_FAILURE_LINES`): see "Failure lines" |
 | `internal/runner/leak.go` | `lib/flakegate/driver/serve.rb` (`report_leaks`, `thread_stack`, `ThreadOrigin`), `Runner.run` (the `leaks` event): see "Leaks" |
 | `internal/diagnose/diagnose.go` | `lib/flakegate/diagnose.rb` (`explain`, `compare`, `worse`, `binom_cdf`) |
 | `flag` package | `lib/flakegate/flags.rb` (same flag syntax and usage output) |
@@ -87,6 +89,29 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   the failure says is direct evidence, and a test can leak and still fail for
   another reason. Go's `explain` still checks `leaked` first; carry this over
   to Go, then drop this note.
+- **Time zone condition (Ruby only).** `Condition#tz` (`alone,tz`, on by
+  default, `-tz=false` to turn off) runs the test with `TZ` set to a zone
+  whose date differs from UTC's at that moment (`Runner.other_date_zone`),
+  and `diagnose` names "time zone or date" when it fails more there. Rails
+  tests that mix `Date.today` with `Time.zone.today` fail only at some hours
+  of the day, so reruns in one sitting miss them. Go has no counterpart: its
+  `time` package flakes of this kind are rarer, and none was ported from it.
+- **Order check.** Go runs a package's tests together; Ruby runs the test
+  files in a target's directory, with its subdirectories, as `rspec DIR` does
+  (a Go package is a directory too), one framework at a time. The drivers
+  serve a `shuffle` command under an `order` scope, and each run is a new
+  process (`Workers#fresh`), as each Go run is a new test binary run, so one
+  run leaves no state for the next. Go reads the shuffled order from
+  `-test.shuffle`; Ruby picks the seed and passes it to RSpec's `--seed` or
+  Minitest's. Tests are matched to targets by file and name, since Go's
+  top-level test names are not unique across Ruby files. `GroupTest` carries
+  a test's key, file, line and name where Go has a name. The reproduce
+  command is `rspec IDS --seed N`, or for Minitest `ruby -Itest -e 'load the
+  directory' -- --seed N -n /A|B/`.
+- **Failure lines.** The drivers report the exception's message, not the
+  test's output, so Go's `capture` has no counterpart, and `ERROR_LINE`
+  matches Ruby's errors: a line from a test file, `Failure/Error:`, an
+  exception class, or expected and actual values.
 - **Subtests.** Go's `Test/Sub` (`target`, `hasSubtest`, `runEach`, the
   per-level `RunPattern`) is already covered: a line in a nested RSpec group or
   an RSpec id names the one example, so nothing was ported.

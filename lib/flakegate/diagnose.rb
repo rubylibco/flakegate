@@ -27,6 +27,13 @@ module Flakegate
       /time(d)?[ -]?out|deadline exceeded|execution expired|did not (finish|complete|return)|within \d+ ?(ns|µs|us|ms|s|m)\b|took too long|waited|unable to find (css|xpath|visible|field|button|link)/i,
       Regexp
     )
+    # EXHAUSTED_WORDS are errors from the machine running out of local ports or
+    # file handles. Many fast reruns of tests that open connections can cause
+    # this themselves: closed TCP connections hold their port for a while.
+    EXHAUSTED_WORDS = T.let(
+      /can'?t assign requested address|cannot assign requested address|EADDRNOTAVAIL|too many open files|EMFILE|no buffer space available|ENOBUFS/i,
+      Regexp
+    )
     NETWORK_WORDS = T.let(
       /connection refused|address already in use|no such host|connection reset|broken pipe|network is unreachable|getaddrinfo|ECONNREFUSED|EADDRINUSE/i,
       Regexp
@@ -45,15 +52,22 @@ module Flakegate
         return nil if r.fails.zero?
 
         text = Array(r.first_failure).join("\n")
-        with_file_only, alone_only, worse_under_stress = compare(r.tallies)
-        cond = [with_file_only, alone_only, worse_under_stress].compact # what the run conditions show
+        with_file_only, alone_only, worse_under_stress, worse_in_other_zone = compare(r.tallies)
+        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone].compact # what the run conditions show
         leaked = nil
         if r.leaked.positive?
           leaked = "it leaves threads running after it ends (#{r.leaked} after #{r.leak_runs} runs)"
           cond << leaked
         end
 
-        if (m = NETWORK_WORDS.match(text))
+        if (m = EXHAUSTED_WORDS.match(text))
+          Diagnosis.new(
+            cause: "out of ports or file handles",
+            advice: "the machine ran out of local ports or file handles, which many fast reruns can cause by themselves; " \
+                    "rerun it with the test framework alone to see if it still fails, and check that the test closes its connections and files",
+            evidence: ["the failure mentions #{quote(T.must(m[0]))}", *cond]
+          )
+        elsif (m = NETWORK_WORDS.match(text))
           Diagnosis.new(
             cause: "network or port",
             advice: "use a port chosen by the OS (0) or an in-process fake instead of a fixed port or a real service",
@@ -64,6 +78,13 @@ module Flakegate
             cause: "async wait",
             advice: "the test waits a fixed time for work done elsewhere; wait for a signal (Queue, ConditionVariable, Thread#join) or poll with a longer deadline",
             evidence: ["the failure is a timeout (#{quote(T.must(m[0]))})", *cond]
+          )
+        elsif worse_in_other_zone
+          Diagnosis.new(
+            cause: "time zone or date",
+            advice: "the test mixes the local date or time (Date.today, Time.now) with UTC or the app's time zone " \
+                    "(Time.zone.today, Date.current), so it fails at some hours of the day; use one zone throughout, or freeze the time",
+            evidence: cond
           )
         elsif with_file_only || alone_only
           Diagnosis.new(
@@ -104,16 +125,24 @@ module Flakegate
       private
 
       # compare looks for failures concentrated in some conditions: only with the
-      # rest of the file, only alone, or more under CPU stress. Where Go's
+      # rest of the file, only alone, more under CPU stress, or more when the
+      # local date differs from UTC's. Where Go's
       # flakegate compares one CPU with several, this compares alone with the
       # whole file: Ruby has no GOMAXPROCS, and test order is the commoner cause.
-      sig { params(tallies: T::Array[Runner::Tally]).returns([T.nilable(String), T.nilable(String), T.nilable(String)]) }
+      sig do
+        params(tallies: T::Array[Runner::Tally]).returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String)])
+      end
       def compare(tallies)
         alone = Count.new
         with_file = Count.new
         calm = Count.new
         stressed = Count.new
+        other_zone = Count.new
         tallies.each do |t|
+          if t.condition.tz # compared only with the calm runs in the machine's own zone
+            other_zone.add(t)
+            next
+          end
           (t.condition.stress ? stressed : calm).add(t)
           next if t.condition.stress # compare scopes without stress, so a timing failure is not taken for test order
 
@@ -128,7 +157,10 @@ module Flakegate
         worse_under_stress = if worse(stressed, calm)
                                "fails more while the CPUs are busy (#{stressed.fails}/#{stressed.runs} vs #{calm.fails}/#{calm.runs})"
                              end
-        [with_file_only, alone_only, worse_under_stress]
+        worse_in_other_zone = if worse(other_zone, calm)
+                                "fails more when today's date differs from UTC's (#{other_zone.fails}/#{other_zone.runs} vs #{calm.fails}/#{calm.runs})"
+                              end
+        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone]
       end
 
       # worse reports whether a fails clearly more often than b: at least twice

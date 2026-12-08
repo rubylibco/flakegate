@@ -16,6 +16,8 @@ module Flakegate
   #   {"op":"list","tests":["12"]}                        find the tests
   #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
+  #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
+  #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
   #
   # Events are JSON lines in $FLAKEGATE_EVENTS, and every command ends with done:
   #
@@ -26,6 +28,7 @@ module Flakegate
   #   {"event":"skip","test":"12"}
   #   {"event":"timing","seconds":1.25}
   #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
+  #   {"event":"pass","test":"./spec/a_spec.rb[1:2]","file":"spec/a_spec.rb","line":7,"name":"A works"}  (shuffle, in run order)
   #   {"event":"done"}
   #   {"event":"error","message":"loading spec/order_spec.rb: NameError: ..."}
   module Driver
@@ -58,12 +61,21 @@ module Flakegate
     #   run_once(keys, seed) { |key, outcome, output| }: runs the tests once,
     #     with the rest of the file if it was started for that, and yields how
     #     each test that ran ended: :pass, :fail or :skip.
+    #   run_shuffled(keys, seed) { |key, [file, line], name, outcome, output| }:
+    #     for the "order" scope, runs the tests in its directory (or just
+    #     keys) once, in the random order seed picks, as the framework's own
+    #     command with that seed would, and yields each as it ends.
     def self.serve(adapter, events)
       commands = $stdin.dup
       $stdin.reopen(File::NULL) # the tests themselves get no input
       resolved = {}
       commands.each_line do |line|
         cmd = JSON.parse(line)
+        if cmd["op"] == "shuffle"
+          shuffle(adapter, events, cmd)
+          events.emit("event" => "done")
+          next
+        end
         tests = cmd.fetch("tests")
         tests.each do |test|
           next if resolved.key?(test)
@@ -81,6 +93,17 @@ module Flakegate
       end
     end
 
+    # shuffle runs the tests once in a random order: see run_shuffled above.
+    def self.shuffle(adapter, events, cmd)
+      seed = cmd.fetch("seed").to_i
+      srand seed
+      adapter.run_shuffled(cmd.fetch("tests"), seed) do |key, (file, line), name, outcome, output|
+        ev = { "event" => outcome.to_s, "test" => key, "file" => file, "line" => line, "name" => name }
+        ev["output"] = output if outcome == :fail
+        events.emit(ev)
+      end
+    end
+
     def self.run(adapter, events, tests, resolved, cmd)
       wanted = {} # key => tests as given
       tests.each { |t| (resolved[t] || []).each { |k| (wanted[k] ||= []) << t } }
@@ -89,6 +112,8 @@ module Flakegate
       # A library starts some threads on first use and keeps them (a pool, a
       # reaper): those are running after the tests' first run in this process,
       # so threads are counted from then, and a leak is one a later run adds.
+      tz_was = ENV["TZ"]
+      ENV["TZ"] = cmd["tz"] if cmd["tz"] # Ruby resets its time zone when TZ changes
       before = [] # threads running when counting starts
       before.concat(Thread.list) if cmd["leaks"] && @ran[wanted.keys.sort]
       leak_runs = 0
@@ -111,6 +136,7 @@ module Flakegate
         end
         @ran[wanted.keys.sort] = true
       end
+      ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
       report_leaks(events, before, leak_runs) if leak_runs.positive?

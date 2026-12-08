@@ -97,6 +97,31 @@ class RunnerTest < Minitest::Test
     assert_equal [0, 0], [off.leaked, file.leaked]
   end
 
+  # Under the tz condition the local date differs from UTC's, so a test that
+  # mixes the two fails every run; in UTC it passes.
+  def test_run_tz_condition_exposes_date_bugs
+    file = "#{FIXTURES}/dates/dates_test.rb"
+    tz_was = ENV.fetch("TZ", nil)
+    ENV["TZ"] = "UTC"
+    utc = T.must(Runner.run(run_opts(file: file, tests: ["test_today_is_utc"], count: 3)).first)
+    other = T.must(Runner.run(run_opts(file: file, tests: ["test_today_is_utc"], count: 3,
+                                       condition: Runner::Condition.new(tz: true))).first)
+    assert_equal [3, 0], [utc.passes, utc.fails]
+    assert_equal [0, 3], [other.passes, other.fails]
+    assert_includes Array(other.first_failure).join("\n"), "the local date is not UTC's"
+    assert_equal "flakegate -test '#{file}:test_today_is_utc' -count 3 -condition alone,tz", other.repro
+  ensure
+    ENV["TZ"] = tz_was
+  end
+
+  def test_other_date_zone
+    [Time.utc(2026, 12, 7, 0, 30), Time.utc(2026, 12, 7, 11, 59), Time.utc(2026, 12, 7, 12, 0), Time.utc(2026, 12, 7, 23, 59)].each do |at|
+      zone = Runner.other_date_zone(at)
+      local = at.getlocal(zone == "Etc/GMT+12" ? "-12:00" : "+14:00")
+      refute_equal [at.year, at.yday], [local.year, local.yday], "#{at}: #{zone}"
+    end
+  end
+
   def test_split_location
     assert_equal ["spec/a_spec.rb", "12"], Runner.split_location("spec/a_spec.rb:12")
     assert_equal ["test/a_test.rb", "A::BTest#test_x"], Runner.split_location("test/a_test.rb:A::BTest#test_x")
@@ -108,6 +133,8 @@ class RunnerTest < Minitest::Test
   def test_condition_parse
     assert_equal Runner::Condition.new(scope: Runner::Scope::WithFile, stress: true), Runner::Condition.parse("file,stress")
     assert_equal "alone", Runner::Condition.parse("alone").to_s
+    assert_equal Runner::Condition.new(tz: true), Runner::Condition.parse("alone,tz")
+    assert_equal "alone,tz", Runner::Condition.new(tz: true).to_s
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }
   end
 

@@ -42,9 +42,12 @@ module Flakegate
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress or ,tz")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
+        fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
+        fs.define("order", :bool, true, "also run the tests in each test's directory together in shuffled orders, " \
+                                        "to find tests that fail after another test (spends a quarter of -budget)")
         fs.define("preload", :bool, true, "load the test helpers once and fork each test's process from that; turn off if the app breaks when forked")
         fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
         fs.define("ruby", :string, "", "command that runs Ruby in the project (default \"bundle exec ruby\" with a Gemfile, else ruby)")
@@ -110,14 +113,22 @@ module Flakegate
         start = Runner.now
         stopped = T.let(nil, T.nilable(String))
         begin
-          results, stopped = if count.positive?
-                               run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"))
-                             else
-                               Runner.run_budget(targets, Runner::Budget.new(
-                                 total: budget, max_runs: max_runs, conditions: conditions(fs.bool("stress")), ruby: ruby,
-                                 workers: workers, leaks: fs.bool("leaks")
-                               ), cancel: cancel)
-                             end
+          if count.positive?
+            results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"))
+          else
+            rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
+            results, stopped = Runner.run_budget(targets, Runner::Budget.new(
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz")), ruby: ruby,
+              workers: workers, leaks: fs.bool("leaks")
+            ), cancel: cancel)
+            if fs.bool("order") && stopped.nil?
+              begin
+                md.order = find_order_deps(targets, results, budget - rerun_budget, workers, ruby, cancel)
+              rescue Cancelled => e
+                stopped = e.message
+              end
+            end
+          end
         rescue Runner::Error, Cancelled => e
           stderr.puts "flakegate: #{e.message}"
           return 2
@@ -138,6 +149,8 @@ module Flakegate
         end
         stdout.print table(rows)
         results.each { |r| print_details(stdout, r) if r.fails.positive? || !r.err.empty? || r.leaked.positive? }
+        code = 1 if md.order.any? && code.zero?
+        md.order.each { |d| print_order_dep(stdout, d) }
         md.results = results
         md.elapsed = Runner.now - start
         stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
@@ -183,11 +196,13 @@ module Flakegate
 
       # conditions are the settings budget runs rotate through: the test alone,
       # the test with the rest of its file in a random order, and optionally
-      # the test alone while every CPU is kept busy.
-      sig { params(stress: T::Boolean).returns(T::Array[Runner::Condition]) }
-      def conditions(stress)
+      # the test alone while every CPU is kept busy, and alone in a time zone
+      # whose date differs from UTC's.
+      sig { params(stress: T::Boolean, tz: T::Boolean).returns(T::Array[Runner::Condition]) }
+      def conditions(stress, tz = true)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs
       end
 
@@ -229,6 +244,42 @@ module Flakegate
           r.leak.each { |l| w.puts "    #{l.strip}" }
         end
         w.puts "  reproduce: #{r.repro}" unless r.repro.empty?
+      end
+
+      # find_order_deps checks the directory of each target's file for
+      # order-dependent tests, splitting total between them, and keeps those
+      # where the victim or the polluter is a target, so a change is not
+      # blamed for problems it does not touch.
+      sig do
+        params(targets: T::Array[Runner::Target], results: T::Array[Runner::Result], total: Float, workers: Runner::Workers,
+               ruby: T.nilable(T::Array[String]), cancel: Cancel).returns(T::Array[Runner::OrderDep])
+      end
+      def find_order_deps(targets, results, total, workers, ruby, cancel)
+        groups = targets.map { |t| [t.dir, File.dirname(t.file), Runner.framework(t.file)] }.uniq
+        is_target = results.to_h { |r| [[r.file, r.name], true] }
+        target = ->(t) { is_target.key?([t.file, t.name]) }
+        deps = T.let([], T::Array[Runner::OrderDep])
+        deadline = Runner.now + total
+        groups.each_with_index do |(dir, group, fw), i|
+          share = (deadline - Runner.now) / (groups.size - i)
+          found, = Runner::Order.new(workers: workers, ruby: ruby, cancel: cancel).find_order_deps(dir, group, fw, share)
+          # A group whose tests cannot all run together is not checked; the reruns already reported on its tests.
+          deps.concat(found.select { |d| target.(d.victim) || (d.polluter && target.(T.must(d.polluter))) })
+        end
+        deps
+      end
+
+      # print_order_dep explains an order-dependent test.
+      sig { params(w: T.any(IO, StringIO), d: Runner::OrderDep).void }
+      def print_order_dep(w, d)
+        w.puts "\n#{Format.order_title(d)} (test order, #{d.group})"
+        w.puts "  it passes on its own, and fails when run in the same process after the other test"
+        w.puts "  what to check: #{Format.order_advice(d)}"
+        if d.failure.any?
+          w.puts "  failure:"
+          d.failure.each { |l| w.puts "    #{l.strip}" }
+        end
+        w.puts "  reproduce: #{d.repro}"
       end
 
       # run_count runs each file's targets in one driver call, count times each.

@@ -93,6 +93,26 @@ class ReportTest < Minitest::Test
     assert_operator got.index("ATest#test_a"), :<, got.index("test_b")
   end
 
+  def test_markdown_report_order
+    victim = Runner::GroupTest.new(key: "./spec/cache_spec.rb[1:1]", file: "spec/cache_spec.rb", line: 4, name: "Cache starts empty")
+    polluter = Runner::GroupTest.new(key: "./spec/user_spec.rb[1:2]", file: "spec/user_spec.rb", line: 9, name: "User caches admin")
+    got = MdReport.new(
+      results: [Runner::Result.new(file: "spec/cache_spec.rb", test: "4", name: "Cache starts empty", passes: 100),
+                Runner::Result.new(file: "spec/user_spec.rb", test: "9", name: "User caches admin", passes: 100)],
+      order: [Runner::OrderDep.new(group: "spec", victim: victim, polluter: polluter,
+                                   failure: ["spec/cache_spec.rb:5: cache not empty"],
+                                   repro: "bundle exec rspec './spec/user_spec.rb[1:2]' './spec/cache_spec.rb[1:1]' --seed 7")]
+    ).to_s
+    ["### Flake check: 2 tests, 1 fails after another test",
+     "#### Tests that fail after another test",
+     "<code>Cache starts empty (spec/cache_spec.rb:4) fails after User caches admin (spec/user_spec.rb:9)</code> (<code>spec</code>)",
+     "User caches admin leaves state behind",
+     "spec/cache_spec.rb:5: cache not empty",
+     "bundle exec rspec './spec/user_spec.rb[1:2]' './spec/cache_spec.rb[1:1]' --seed 7"].each do |want|
+      assert_includes got, want
+    end
+  end
+
   def test_durations
     assert_equal "2m0s", Format.duration(120)
     assert_equal "1m30s", Format.duration(90)
