@@ -36,4 +36,8 @@ that followed this benchmark:
 | Polluters and leaks reported | 3/4 |
 | False positives | 0/7 |
 
+After the chaos condition, the async wait and concurrency cases (1 of 4
+caught before) were all caught, with the right cause, and no stable control
+was flagged.
+
 Add a row here when a change moves these numbers.

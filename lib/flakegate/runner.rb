@@ -39,31 +39,34 @@ module Flakegate
       # or the app's zone fails now, not only at some hours of the day. A
       # Ruby-only condition: Go's flakegate has no counterpart.
       const :tz, T::Boolean, default: false
+      # Switch threads at random lines, delay thread starts and stretch sleeps
+      # (see driver/chaos.rb), so races and fixed waits fail now. Ruby only.
+      const :chaos, T::Boolean, default: false
 
       sig { returns(String) }
-      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz)].compact.join(",")
+      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos)].compact.join(",")
 
       sig { params(other: T.untyped).returns(T::Boolean) }
       def ==(other)
         return false unless other.is_a?(Condition)
 
-        other.scope == scope && other.stress == stress && other.tz == tz
+        other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress, tz].hash
+      def hash = [scope, stress, tz, chaos].hash
 
-      # parse reads a condition as to_s writes it, e.g. "alone", "file,stress" or "alone,tz".
+      # parse reads a condition as to_s writes it, e.g. "alone", "file,stress", "alone,tz" or "alone,chaos".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        if scope.nil? || (rest - %w[stress tz]).any?
-          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress or ,tz"
+        if scope.nil? || (rest - %w[stress tz chaos]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz or ,chaos"
         end
 
-        new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"))
+        new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"))
       end
     end
 
@@ -340,6 +343,7 @@ module Flakegate
         command["state"] = true if opts.state && alone # likewise for state left changed
         command["trace"] = true if opts.trace
         command["tz"] = other_date_zone if cond.tz
+        command["chaos"] = true if cond.chaos
         out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
         seconds = out.events.select { |ev| ev["event"] == "timing" }.sum(0.0) { |ev| ev["seconds"].to_f }
@@ -763,7 +767,7 @@ module Flakegate
                     ["#{bundle}ruby -Itest #{opts.file}", "--seed #{seed}"]
                   end
                 else
-                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress || cond.tz)]
+                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress || cond.tz || cond.chaos)]
                 end
         parts.unshift("flakegate stress --") if cond.stress && cond.scope == Scope::WithFile
         parts.join(" ")

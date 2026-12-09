@@ -134,6 +134,20 @@ class RunnerTest < Minitest::Test
     assert_empty Runner.suspects(1, 20, lines) # one failure is not enough to compare
   end
 
+  # Under chaos a race on a counter shows; alone it does not, and a
+  # synchronized counter passes under both.
+  def test_run_chaos_condition_exposes_races
+    file = "#{FIXTURES}/chaos/race_test.rb"
+    chaos = Runner::Condition.new(chaos: true)
+    calm, = Runner.run(run_opts(file: file, tests: ["test_counter_race"], count: 30))
+    raced, = Runner.run(run_opts(file: file, tests: ["test_counter_race"], count: 30, condition: chaos))
+    locked, = Runner.run(run_opts(file: file, tests: ["test_locked_counter"], count: 30, condition: chaos))
+    assert_equal "stable", T.must(calm).status
+    assert_operator T.must(raced).fails, :>, 0, "a race under chaos"
+    assert_match(/-condition alone,chaos/, T.must(raced).repro)
+    assert_equal "stable", T.must(locked).status
+  end
+
   # A thread left running is reported with where it waits and who started
   # it; one that is still finishing, or that the test waits for, is not.
   def test_run_reports_leaked_threads
@@ -206,6 +220,8 @@ class RunnerTest < Minitest::Test
     assert_equal "alone", Runner::Condition.parse("alone").to_s
     assert_equal Runner::Condition.new(tz: true), Runner::Condition.parse("alone,tz")
     assert_equal "alone,tz", Runner::Condition.new(tz: true).to_s
+    assert_equal Runner::Condition.new(chaos: true), Runner::Condition.parse("alone,chaos")
+    refute_equal Runner::Condition.new(chaos: true), Runner::Condition.new
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }
   end
 
