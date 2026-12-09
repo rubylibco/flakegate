@@ -52,8 +52,10 @@ module Flakegate
         return nil if r.fails.zero?
 
         text = Array(r.first_failure).join("\n")
-        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired = compare(r.tallies)
-        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired].compact # what the run conditions show
+        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled =
+          compare(r.tallies)
+        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired,
+                worse_traveled].compact # what the run conditions show
         leaked = nil
         if r.leaked.positive?
           leaked = "it leaves threads running after it ends (#{r.leaked} after #{r.leak_runs} runs)"
@@ -79,11 +81,22 @@ module Flakegate
             advice: "the test waits a fixed time for work done elsewhere; wait for a signal (Queue, ConditionVariable, Thread#join) or poll with a longer deadline",
             evidence: ["the failure is a timeout (#{quote(T.must(m[0]))})", *cond]
           )
-        elsif worse_in_other_zone
+        elsif (replayed = r.seed_replay) && replayed[2].positive? && replayed[1] == replayed[2]
+          seed, = replayed
+          Diagnosis.new(
+            cause: "randomness",
+            advice: "the test's random data decides whether it passes: look for rand, shuffle, sample, SecureRandom, Faker or factories " \
+                    "with random values, and fix the data or handle the value that fails; replay it with " \
+                    "flakegate -test '#{r.location}' -count 3 -seed #{seed}",
+            evidence: ["it fails every time it reruns with seed #{seed} (#{replayed[1]}/#{replayed[2]}), " \
+                       "and in #{Format.percent(r.fail_rate)} of runs with other seeds", *cond]
+          )
+        elsif worse_in_other_zone || worse_traveled
           Diagnosis.new(
             cause: "time zone or date",
-            advice: "the test mixes the local date or time (Date.today, Time.now) with UTC or the app's time zone " \
-                    "(Time.zone.today, Date.current), so it fails at some hours of the day; use one zone throughout, or freeze the time",
+            advice: "the test depends on the date or time it runs at: it mixes the local date (Date.today, Time.now) with UTC or the " \
+                    "app's zone (Time.zone.today, Date.current), or computes tomorrow, next month or a minute from now, which crosses " \
+                    "into another day, month or year at some moments; use one zone throughout, and freeze the time (travel_to) in the test",
             evidence: cond
           )
         elsif worse_paired
@@ -164,7 +177,7 @@ module Flakegate
       sig do
         params(tallies: T::Array[Runner::Tally])
           .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String),
-                    T.nilable(String)])
+                    T.nilable(String), T.nilable(String)])
       end
       def compare(tallies)
         alone = Count.new
@@ -175,7 +188,12 @@ module Flakegate
         chaos = Count.new
         unordered = Count.new
         paired = Count.new
+        traveled = Count.new
         tallies.each do |t|
+          if t.condition.travel
+            traveled.add(t)
+            next
+          end
           if t.condition.pair
             paired.add(t)
             next
@@ -218,7 +236,10 @@ module Flakegate
         worse_paired = if worse(paired, calm)
                          "fails more when two copies run at once (#{paired.fails}/#{paired.runs} vs #{calm.fails}/#{calm.runs})"
                        end
-        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired]
+        worse_traveled = if worse(traveled, calm)
+                           "fails more with the clock at the end of a day, month or year (#{traveled.fails}/#{traveled.runs} vs #{calm.fails}/#{calm.runs})"
+                         end
+        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled]
       end
 
       # binom_cdf is the chance of k or fewer successes in n trials with success chance p.

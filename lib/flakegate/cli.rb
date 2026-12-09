@@ -42,7 +42,7 @@ module Flakegate
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered or ,pair")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered, ,pair or ,travel")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("chaos", :bool, true, "also run with threads switched and delayed at random and sleeps stretched, to expose races and fixed waits")
         fs.define("unordered", :bool, true, "also run with unordered results shuffled (SQL with no ORDER BY, Dir.children), " \
@@ -50,6 +50,8 @@ module Flakegate
         fs.define("pair", :string, "auto", "also run two copies of each test at once, as parallel CI does, to expose shared ports, files " \
                                             "and keys: true, false, or auto (when the project uses parallel_tests, flatware, turbo_tests or parallelize)")
         fs.define("network", :bool, true, "report hosts beyond this machine and its private network that a test connects to")
+        fs.define("travel", :bool, true, "also run with the clock moved to the end of a day, a month and a year, to expose date bugs")
+        fs.define("seed", :int, 0, "with -count: run every time with this seed, to replay a run that failed")
         fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("state", :bool, true, "report shared state a test leaves changed after it ends: env vars, globals, " \
@@ -135,11 +137,11 @@ module Flakegate
         stopped = T.let(nil, T.nilable(String))
         begin
           if count.positive?
-            results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"), fs.bool("state"))
+            results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"), fs.bool("state"), fs.int("seed"))
           else
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
-              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair), ruby: ruby,
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair, fs.bool("travel")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"), network: fs.bool("network"),
               parallel: [fs.int("parallel"), 1].max
             ), cancel: cancel)
@@ -233,15 +235,17 @@ module Flakegate
       # whose date differs from UTC's, alone under chaos, and alone with
       # unordered results shuffled.
       sig do
-        params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean, pair: T::Boolean).returns(T::Array[Runner::Condition])
+        params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean, pair: T::Boolean, travel: T::Boolean)
+          .returns(T::Array[Runner::Condition])
       end
-      def conditions(stress, tz = true, chaos = true, unordered = true, pair = false)
+      def conditions(stress, tz = true, chaos = true, unordered = true, pair = false, travel = true)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, chaos: true) if chaos
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, unordered: true) if unordered
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, pair: true) if pair
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, travel: true) if travel
         cs
       end
 
@@ -377,14 +381,16 @@ module Flakegate
       end
 
       # run_count runs each file's targets in one driver call, count times each.
-      sig { params(targets: T::Array[Runner::Target], count: Integer, cond: Runner::Condition, ruby: T.nilable(T::Array[String]), cancel: Cancel, leaks: T::Boolean, state: T::Boolean).returns([T::Array[Runner::Result], T.nilable(String)]) }
-      def run_count(targets, count, cond, ruby, cancel, leaks, state)
+      sig { params(targets: T::Array[Runner::Target], count: Integer, cond: Runner::Condition, ruby: T.nilable(T::Array[String]), cancel: Cancel, leaks: T::Boolean, state: T::Boolean,
+                     seed: Integer).returns([T::Array[Runner::Result], T.nilable(String)]) }
+      def run_count(targets, count, cond, ruby, cancel, leaks, state, seed = 0)
         results = T.let([], T::Array[Runner::Result])
         targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
           tests = ts.map(&:test)
           begin
             results.concat(Runner.run(Runner::Options.new(dir: dir, file: file, tests: tests, count: count,
-                                                          condition: cond, ruby: ruby, cancel: cancel, leaks: leaks, state: state)))
+                                                          condition: cond, ruby: ruby, cancel: cancel, leaks: leaks, state: state,
+                                                          seed: seed.positive? ? seed : nil, same_seed: seed.positive?)))
           rescue Cancelled => e
             return [results, e.message]
           rescue Runner::Error => e # record it on this file's tests and go on with the others
