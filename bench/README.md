@@ -40,4 +40,8 @@ After the chaos condition, the async wait and concurrency cases (1 of 4
 caught before) were all caught, with the right cause, and no stable control
 was flagged.
 
+The unordered condition caught the unordered results case, with the right
+cause. Its first version also flagged a stable control: its `Dir.children`
+override dropped `encoding:`, which broke `Dir.mktmpdir`'s cleanup.
+
 Add a row here when a change moves these numbers.

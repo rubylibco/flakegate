@@ -1,0 +1,10 @@
+# frozen_string_literal: true
+
+# A project with ActiveRecord and SQLite, for the unordered results test. It
+# is not in flakegate's own bundle: the test skips itself unless this one is
+# installed (bundle install here; CI does it in the "unordered SQL" job).
+source "https://rubygems.org"
+
+gem "activerecord", ">= 7.1"
+gem "minitest"
+gem "sqlite3", ">= 2.0"

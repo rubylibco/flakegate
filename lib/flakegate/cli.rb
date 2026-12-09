@@ -42,9 +42,11 @@ module Flakegate
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz or ,chaos")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos or ,unordered")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("chaos", :bool, true, "also run with threads switched and delayed at random and sleeps stretched, to expose races and fixed waits")
+        fs.define("unordered", :bool, true, "also run with unordered results shuffled (SQL with no ORDER BY, Dir.children), " \
+                                            "to expose tests that assume their order")
         fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("state", :bool, true, "report shared state a test leaves changed after it ends: env vars, globals, " \
@@ -126,7 +128,7 @@ module Flakegate
           else
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
-              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos")), ruby: ruby,
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"),
               parallel: [fs.int("parallel"), 1].max
             ), cancel: cancel)
@@ -217,13 +219,15 @@ module Flakegate
       # conditions are the settings budget runs rotate through: the test alone,
       # the test with the rest of its file in a random order, and optionally
       # the test alone while every CPU is kept busy, and alone in a time zone
-      # whose date differs from UTC's, and alone under chaos.
-      sig { params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean).returns(T::Array[Runner::Condition]) }
-      def conditions(stress, tz = true, chaos = true)
+      # whose date differs from UTC's, alone under chaos, and alone with
+      # unordered results shuffled.
+      sig { params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean).returns(T::Array[Runner::Condition]) }
+      def conditions(stress, tz = true, chaos = true, unordered = true)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, chaos: true) if chaos
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, unordered: true) if unordered
         cs
       end
 

@@ -52,8 +52,8 @@ module Flakegate
         return nil if r.fails.zero?
 
         text = Array(r.first_failure).join("\n")
-        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos = compare(r.tallies)
-        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos].compact # what the run conditions show
+        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered = compare(r.tallies)
+        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered].compact # what the run conditions show
         leaked = nil
         if r.leaked.positive?
           leaked = "it leaves threads running after it ends (#{r.leaked} after #{r.leak_runs} runs)"
@@ -84,6 +84,13 @@ module Flakegate
             cause: "time zone or date",
             advice: "the test mixes the local date or time (Date.today, Time.now) with UTC or the app's time zone " \
                     "(Time.zone.today, Date.current), so it fails at some hours of the day; use one zone throughout, or freeze the time",
+            evidence: cond
+          )
+        elsif worse_unordered
+          Diagnosis.new(
+            cause: "unordered results",
+            advice: "the test assumes an order nothing promises: a query with no ORDER BY (and find_by or take when several rows match), " \
+                    "or Dir.children and Dir.entries; add an order to the query, or compare without order (match_array, sort)",
             evidence: cond
           )
         elsif worse_under_chaos
@@ -144,12 +151,12 @@ module Flakegate
 
       # compare looks for failures concentrated in some conditions: only with the
       # rest of the file, only alone, more under CPU stress, or more when the
-      # local date differs from UTC's, or more under chaos. Where Go's
+      # local date differs from UTC's, or more under chaos or with unordered results shuffled. Where Go's
       # flakegate compares one CPU with several, this compares alone with the
       # whole file: Ruby has no GOMAXPROCS, and test order is the commoner cause.
       sig do
         params(tallies: T::Array[Runner::Tally])
-          .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String)])
+          .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String)])
       end
       def compare(tallies)
         alone = Count.new
@@ -158,9 +165,14 @@ module Flakegate
         stressed = Count.new
         other_zone = Count.new
         chaos = Count.new
+        unordered = Count.new
         tallies.each do |t|
           if t.condition.chaos # likewise
             chaos.add(t)
+            next
+          end
+          if t.condition.unordered
+            unordered.add(t)
             next
           end
           if t.condition.tz # compared only with the calm runs in the machine's own zone
@@ -187,7 +199,10 @@ module Flakegate
         worse_under_chaos = if worse(chaos, calm)
                               "fails more with threads switched and delayed at random (#{chaos.fails}/#{chaos.runs} vs #{calm.fails}/#{calm.runs})"
                             end
-        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos]
+        worse_unordered = if worse(unordered, calm)
+                            "fails more with unordered results shuffled (#{unordered.fails}/#{unordered.runs} vs #{calm.fails}/#{calm.runs})"
+                          end
+        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered]
       end
 
       # binom_cdf is the chance of k or fewer successes in n trials with success chance p.

@@ -5,6 +5,7 @@ require "json"
 require_relative "state"
 require_relative "trace"
 require_relative "chaos"
+require_relative "unordered"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -21,6 +22,7 @@ module Flakegate
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
   #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
   #   {"op":"run",...,"chaos":true}                       with threads switched and delayed at random (see chaos.rb)
+  #   {"op":"run",...,"unordered":true}                   with unordered results shuffled (see unordered.rb)
   #   {"op":"run",...,"trace":true}                       and report the project's lines some runs execute and others do not
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
@@ -135,6 +137,7 @@ module Flakegate
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
       Chaos.enable(seed) if cmd["chaos"]
+      Unordered.enable(seed) if cmd["unordered"]
       cmd.fetch("count").times do |i|
         run_seed = (seed + i) % 0xFFFF
         srand run_seed
@@ -171,6 +174,7 @@ module Flakegate
         @ran[wanted.keys.sort] = true
       end
       Chaos.disable if cmd["chaos"]
+      Unordered.disable if cmd["unordered"]
       ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - state_seconds, 0.0].max)
