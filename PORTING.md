@@ -30,6 +30,7 @@ it applies at all, and note the decision here.
 | `internal/basecheck/basecheck.go` | `lib/flakegate/basecheck.rb` (`Worktree.open`, `#close`, `#check`, `Kind`, `Outcome`, `judge`): see "Base check" |
 | `internal/runner/order.go` | `lib/flakegate/order.rb` (`OrderDep`, `Order`, `find_order_deps`, `check`, `fails_with`, `run_once`, `GroupRun` for `pkgRun`): see "Order check" |
 | `internal/runner/failure.go` | `lib/flakegate/failure.rb` (`failure_lines`, `MAX_FAILURE_LINES`): see "Failure lines" |
+| (none) | `lib/flakegate/driver/state.rb` (`State.snapshot`, `diff`), `Result#state_left`: see "State left changed" |
 | `internal/runner/leak.go` | `lib/flakegate/driver/serve.rb` (`report_leaks`, `thread_stack`, `ThreadOrigin`), `Runner.run` (the `leaks` event): see "Leaks" |
 | `internal/diagnose/diagnose.go` | `lib/flakegate/diagnose.rb` (`explain`, `compare`, `worse`, `binom_cdf`) |
 | `flag` package | `lib/flakegate/flags.rb` (same flag syntax and usage output) |
@@ -85,6 +86,19 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   libraries start pools on first use (concurrent-ruby's executors, which Rails
   uses) and keep them, and counted from the first run every test that touched
   one was reported as leaking it.
+- **State left changed (Ruby only).** The driver compares shared state
+  before and after a test's first run in its process, when it runs alone
+  (`-state`, on by default): env vars (names only), globals, the app's class
+  variables, class-level instance variables and mutable constants (modules
+  whose constant is defined under the project, outside `vendor/` and gems,
+  found with `const_source_location`, so not on Ruby 2.6), the clock, Rails'
+  `Time.zone`, `I18n.locale`, `Dir.pwd` and ActiveRecord table row counts.
+  Only the first run is compared, since a test that sets state the same way
+  every run shows no change after that; class-level values and globals going
+  from unset or nil to a value are memoization and not reported. Following
+  PolDet (Gyori et al., ISSTA 2015). Go has no counterpart: Go tests share
+  less hidden state, though package-level variables and `os.Setenv` would be
+  the same check.
 - **A failure that mentions shared state outranks a leak.** `explain` checks
   `ORDER_WORDS` before a leaked thread, and keeps the leak as evidence: what
   the failure says is direct evidence, and a test can leak and still fail for

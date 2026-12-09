@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "json"
+require_relative "state"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -16,6 +17,7 @@ module Flakegate
   #   {"op":"list","tests":["12"]}                        find the tests
   #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
+  #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
   #
@@ -28,6 +30,7 @@ module Flakegate
   #   {"event":"skip","test":"12"}
   #   {"event":"timing","seconds":1.25}
   #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
+  #   {"event":"state","changes":["ENV[\"API_URL\"] was set", "Cart.@@tax changed from 0.2 to 0.25"]}
   #   {"event":"pass","test":"./spec/a_spec.rb[1:2]","file":"spec/a_spec.rb","line":7,"name":"A works"}  (shuffle, in run order)
   #   {"event":"done"}
   #   {"event":"error","message":"loading spec/order_spec.rb: NameError: ..."}
@@ -117,18 +120,35 @@ module Flakegate
       ENV["TZ"] = cmd["tz"] if cmd["tz"] # Ruby resets its time zone when TZ changes
       before = [] # threads running when counting starts
       before.concat(Thread.list) if cmd["leaks"] && @ran[wanted.keys.sort]
+      # State is compared around the tests' first run in this process: a test
+      # that sets state and never restores it sets it the same way every run,
+      # so later runs would show no change.
+      check_state = cmd["state"] && !@ran[wanted.keys.sort]
+      state_seconds = 0.0 # time spent taking snapshots, left out of the timing
       leak_runs = 0
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
       cmd.fetch("count").times do |i|
         run_seed = (seed + i) % 0xFFFF
         srand run_seed
+        state_before = nil
+        if check_state && i.zero?
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          modules = State.app_modules
+          state_before = State.snapshot(modules)
+          state_seconds += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t
+        end
         adapter.run_once(wanted.keys, run_seed) do |key, outcome, output|
           (wanted[key] || []).each do |test|
             ev = { "event" => outcome.to_s, "test" => test }
             ev.merge!("seed" => run_seed, "output" => output) if outcome == :fail
             events.emit(ev)
           end
+        end
+        if state_before
+          t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          events.emit("event" => "state", "changes" => State.diff(state_before, State.snapshot(modules)))
+          state_seconds += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t
         end
         if !before.empty?
           leak_runs += 1
@@ -139,7 +159,7 @@ module Flakegate
       end
       ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
-      events.emit("event" => "timing", "seconds" => Process.clock_gettime(Process::CLOCK_MONOTONIC) - started)
+      events.emit("event" => "timing", "seconds" => [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - state_seconds, 0.0].max)
       report_leaks(events, before, leak_runs) if leak_runs.positive?
     end
     @ran = {} # tests (by keys) run in this process: threads they start first time may be a library's

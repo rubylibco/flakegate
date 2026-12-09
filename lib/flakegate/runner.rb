@@ -97,6 +97,9 @@ module Flakegate
       prop :leaked, Integer, default: 0
       prop :leak_runs, Integer, default: 0 # runs that could leak in that call (not the first in its process): leaked close to it means every run leaks
       prop :leak, T::Array[String], default: [] # where the first thread left running in that call is, and who started it
+      # Shared state its first run in a process left changed, e.g. "ENV[\"API_URL\"] was set".
+      # Empty when it left none or was not checked.
+      prop :state_left, T::Array[String], default: []
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -154,6 +157,7 @@ module Flakegate
           self.leak_runs = other.leak_runs
           self.leak = other.leak
         end
+        self.state_left = other.state_left if state_left.empty?
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -182,6 +186,7 @@ module Flakegate
       const :cancel, T.nilable(Cancel)
       const :workers, T.nilable(Workers) # keep the test process for later calls; nil means one process per call
       const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone, from its second run
+      const :state, T::Boolean, default: false # report shared state the test leaves changed; checked for one test run alone, on its first run in its process
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -204,6 +209,7 @@ module Flakegate
       const :ruby, T.nilable(T::Array[String]) # command that runs Ruby in the project; nil picks one
       const :workers, T.nilable(Workers) # keep each test process for later rounds; nil means one process per round
       const :leaks, T::Boolean, default: false # report threads tests leave running
+      const :state, T::Boolean, default: false # report shared state tests leave changed
     end
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
@@ -252,7 +258,9 @@ module Flakegate
         command = { "op" => "run", "tests" => opts.tests, "count" => opts.count, "seed" => Random.new_seed % 0xFFFF }
         # Run with its file or with other tests, a thread left running could be
         # any test's, so leaks are checked only for one test run alone.
-        command["leaks"] = true if opts.leaks && cond.scope == Scope::Alone && opts.tests.size == 1
+        alone = cond.scope == Scope::Alone && opts.tests.size == 1
+        command["leaks"] = true if opts.leaks && alone
+        command["state"] = true if opts.state && alone # likewise for state left changed
         command["tz"] = other_date_zone if cond.tz
         out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
@@ -279,6 +287,7 @@ module Flakegate
         end
 
         leaks = out.events.find { |ev| ev["event"] == "leaks" }
+        state = out.events.find { |ev| ev["event"] == "state" }
         results = opts.tests.map do |t|
           r = T.must(by_test[t])
           r.tallies = [Tally.new(condition: cond, passes: r.passes, fails: r.fails)]
@@ -287,6 +296,7 @@ module Flakegate
             r.leak_runs = leaks["runs"].to_i # threads are counted from the test's second run in its process
             r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
           end
+          r.state_left = Array(state["changes"]).map(&:to_s) if state
           r
         end
         missing = results.select { |r| r.runs.zero? && r.skips.zero? }
@@ -452,6 +462,7 @@ module Flakegate
             dir: t.dir, file: t.file, tests: [t.test], count: count,
             condition: T.must(conditions[ci]), ruby: b.ruby, cancel: cancel, workers: b.workers,
             leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
+            state: b.state && total.state_left.empty?,
             timeout: [2 * share, 60.0].max # a hung test should not run forever
           ))
           # On cancel run raises Cancelled, dropping this round: the test killed

@@ -93,6 +93,20 @@ class ReportTest < Minitest::Test
     assert_operator got.index("ATest#test_a"), :<, got.index("test_b")
   end
 
+  def test_markdown_report_state_left
+    state = Runner::Result.new(file: "test/a_test.rb", test: "test_a", name: "ATest#test_a", passes: 12,
+                               state_left: ['ENV["API_URL"] was set', "Cart.@@tax changed from 0.2 to 0.25"])
+    got = MdReport.new(base: "main", budget: 60.0, results: [Runner::Result.new(file: "test/a_test.rb", test: "test_b", passes: 9), state]).to_s
+    [
+      "### Flake check: 2 tests, none failed (1 leaves state changed)",
+      "| `ATest#test_a` | `test/a_test.rb:test_a` | 0/12 | stable: fails <22% of runs (95% confidence); leaves state changed |",
+      "<code>ATest#test_a</code> stable: details</summary>",
+      "**Leaves state changed.** To fix it, restore what it changes in teardown",
+      "ENV[\"API_URL\"] was set\nCart.@@tax changed from 0.2 to 0.25\n",
+    ].each { |want| assert_includes got, want }
+    assert_operator got.index("ATest#test_a"), :<, got.index("test_b")
+  end
+
   def test_markdown_report_order
     victim = Runner::GroupTest.new(key: "./spec/cache_spec.rb[1:1]", file: "spec/cache_spec.rb", line: 4, name: "Cache starts empty")
     polluter = Runner::GroupTest.new(key: "./spec/user_spec.rb[1:2]", file: "spec/user_spec.rb", line: 9, name: "User caches admin")

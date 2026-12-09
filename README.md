@@ -79,6 +79,7 @@ Common options:
 | `-base main` | Branch to compare against |
 | `-budget 2m` | How long to spend running tests |
 | `-leaks=false` | Don't report threads tests leave running |
+| `-state=false` | Don't report shared state tests leave changed |
 | `-order=false` | Don't look for tests that fail after another test |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
@@ -135,6 +136,25 @@ can change shared state or make them fail. The report shows where the thread
 is stuck and where the test started it. Leaks don't change the exit code. A
 test is checked for them when it runs alone, so another test's threads are
 not blamed on it.
+
+flakegate also reports tests that leave shared state changed after they
+end, even when they pass. A test that sets an env var, a global, a class
+variable or setting, fills a constant's cache, leaves the clock frozen or
+moved (`travel_to` without `travel_back`), changes `Time.zone` or
+`I18n.locale`, or creates database rows outside its transaction, makes a
+later test fail only when it runs after it. flakegate compares that state
+before and after the test's first run on its own, so a test that sets it the
+same way every run is still caught, and state set on first use, such as
+`@cache ||= {}`, is not reported. Only env var names are shown, never their
+values. State left changed doesn't change the exit code:
+
+```
+CartTest#test_discount stable
+  leaves state changed:
+    ENV["DISCOUNT_CODE"] was set
+    Cart.@@tax changed from 0.2 to 0.25
+  to fix it: restore what it changes in teardown or an after hook (env vars, globals, class settings, caches), ...
+```
 
 flakegate loads your test helpers (`spec_helper`, `rails_helper` or
 `test_helper`), and with them usually your app, once, then forks each test's
