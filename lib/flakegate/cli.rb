@@ -46,6 +46,8 @@ module Flakegate
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
+        fs.define("state", :bool, true, "report shared state a test leaves changed after it ends: env vars, globals, " \
+                                        "class variables, mutable constants, the clock, the time zone and database rows")
         fs.define("order", :bool, true, "also run the tests in each test's directory together in shuffled orders, " \
                                         "to find tests that fail after another test (spends a quarter of -budget)")
         fs.define("base-check", :bool, true, "rerun tests that fail on the base commit too; a test that fails as often there " \
@@ -116,12 +118,12 @@ module Flakegate
         stopped = T.let(nil, T.nilable(String))
         begin
           if count.positive?
-            results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"))
+            results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"), fs.bool("state"))
           else
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
               total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz")), ruby: ruby,
-              workers: workers, leaks: fs.bool("leaks")
+              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state")
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
               begin
@@ -156,7 +158,7 @@ module Flakegate
           [r.location, r.display_name, "#{r.fails}/#{r.runs} failed", r.status, verdict]
         end
         stdout.print table(rows)
-        results.each { |r| print_details(stdout, r, md.on_base[r.location]) if r.fails.positive? || !r.err.empty? || r.leaked.positive? }
+        results.each { |r| print_details(stdout, r, md.on_base[r.location]) if Format.needs_details(r) }
         code = 1 if md.order.any? && code.zero?
         md.order.each { |d| print_order_dep(stdout, d) }
         md.results = results
@@ -293,6 +295,11 @@ module Flakegate
           w.puts "  first thread left running:"
           r.leak.each { |l| w.puts "    #{l.strip}" }
         end
+        if r.state_left.any?
+          w.puts "  leaves state changed:"
+          r.state_left.each { |l| w.puts "    #{l}" }
+          w.puts "  to fix it: #{Format::STATE_ADVICE}"
+        end
         w.puts "  reproduce: #{r.repro}" unless r.repro.empty?
       end
 
@@ -333,14 +340,14 @@ module Flakegate
       end
 
       # run_count runs each file's targets in one driver call, count times each.
-      sig { params(targets: T::Array[Runner::Target], count: Integer, cond: Runner::Condition, ruby: T.nilable(T::Array[String]), cancel: Cancel, leaks: T::Boolean).returns([T::Array[Runner::Result], T.nilable(String)]) }
-      def run_count(targets, count, cond, ruby, cancel, leaks)
+      sig { params(targets: T::Array[Runner::Target], count: Integer, cond: Runner::Condition, ruby: T.nilable(T::Array[String]), cancel: Cancel, leaks: T::Boolean, state: T::Boolean).returns([T::Array[Runner::Result], T.nilable(String)]) }
+      def run_count(targets, count, cond, ruby, cancel, leaks, state)
         results = T.let([], T::Array[Runner::Result])
         targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
           tests = ts.map(&:test)
           begin
             results.concat(Runner.run(Runner::Options.new(dir: dir, file: file, tests: tests, count: count,
-                                                          condition: cond, ruby: ruby, cancel: cancel, leaks: leaks)))
+                                                          condition: cond, ruby: ruby, cancel: cancel, leaks: leaks, state: state)))
           rescue Cancelled => e
             return [results, e.message]
           rescue Runner::Error => e # record it on this file's tests and go on with the others

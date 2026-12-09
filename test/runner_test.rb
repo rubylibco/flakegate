@@ -10,6 +10,8 @@ class RunnerTest < Minitest::Test
   FLAKY_SPEC = "#{FIXTURES}/flaky/flaky_spec.rb".freeze
   CRASH = "#{FIXTURES}/crash/crash_test.rb".freeze
   LEAKY = "#{FIXTURES}/leaky/leaky_test.rb".freeze
+  STATE = "#{FIXTURES}/state/state_test.rb".freeze
+  STATE_SPEC = "#{FIXTURES}/state/state_spec.rb".freeze
 
   def run_opts(file:, tests:, count:, condition: Runner::Condition.new)
     Runner::Options.new(dir: ROOT, file: file, tests: tests, count: count, condition: condition)
@@ -72,6 +74,38 @@ class RunnerTest < Minitest::Test
     end
     err = assert_raises(Runner::Error) { Runner.run(run_opts(file: FLAKY_SPEC, tests: ["5"], count: 1)) }
     assert_match(/names \d+ examples/, err.message)
+  end
+
+  # Shared state a test leaves changed is reported; state set on first use,
+  # as a cache is, or changed and put back, is not.
+  def test_run_reports_state_left_changed
+    want = {
+      "test_sets_env" => ['ENV["FLAKEGATE_FIXTURE_FLAG"] was set'],
+      "test_sets_class_variable" => ["StateSettings.@@tax changed from 0.2 to 0.25"],
+      "test_sets_class_instance_variable" => ["StateSettings.@mode changed from :normal to :fast"],
+      "test_fills_constant" => ["StateSettings::PRICES changed from Hash of 0 to Hash of 1"],
+      "test_sets_global" => ["$state_flag changed from false to true"],
+      "test_freezes_time" => ["Time.now changed from the real time to frozen"],
+      "test_memoizes" => [],
+      "test_restores" => [],
+    }
+    want.each do |test, changes|
+      r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: STATE, tests: [test], count: 3, state: true)).first)
+      assert_equal [changes, "stable", 3], [r.state_left, r.status, r.runs], test
+    end
+    [["8", ['ENV["FLAKEGATE_FIXTURE_SPEC"] was set']], ["12", []]].each do |line, changes|
+      r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: STATE_SPEC, tests: [line], count: 3, state: true)).first)
+      assert_equal changes, r.state_left, "#{STATE_SPEC}:#{line}"
+    end
+    # The order fixtures' polluter fills a top-level constant.
+    r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: "#{FIXTURES}/order/polluter_test.rb", tests: ["test_polluter"],
+                                              count: 2, state: true)).first)
+    assert_equal ["OrderCache changed from Hash of 0 to Hash of 1"], r.state_left
+    # Without state: true, or run with its file, it is not checked.
+    off = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: STATE, tests: ["test_sets_env"], count: 2)).first)
+    file = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: STATE, tests: ["test_sets_env"], count: 2, state: true,
+                                                 condition: Runner::Condition.new(scope: Runner::Scope::WithFile))).first)
+    assert_equal [[], []], [off.state_left, file.state_left]
   end
 
   # A thread left running is reported with where it waits and who started

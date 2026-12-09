@@ -43,6 +43,12 @@ module Flakegate
       elsif leaking > 1
         notes << "#{leaking} leave threads running"
       end
+      changing = results.count { |r| r.state_left.any? }
+      if changing == 1
+        notes << "1 leaves state changed"
+      elsif changing > 1
+        notes << "#{changing} leave state changed"
+      end
       note = notes.empty? ? "" : " (#{notes.join(", ")})"
       order_note = if order.size == 1
                      ", 1 fails after another test"
@@ -86,7 +92,7 @@ module Flakegate
       end
 
       results.each do |r|
-        next unless needs_details(r)
+        next unless Format.needs_details(r)
 
         what = r.repro.empty? ? "details" : "details and reproduce command"
         b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: #{what}</summary>\n\n"
@@ -111,6 +117,11 @@ module Flakegate
           b << "**Leaves threads running:** #{Format.leak_summary(r)}. To fix it, #{Format::LEAK_ADVICE}.\n\n"
           b << "First thread left running:\n\n```text\n"
           r.leak.each { |l| b << "#{l.rstrip}\n" }
+          b << "```\n\n"
+        end
+        if r.state_left.any?
+          b << "**Leaves state changed.** To fix it, #{Format::STATE_ADVICE}.\n\n```text\n"
+          r.state_left.each { |l| b << "#{l}\n" }
           b << "```\n\n"
         end
         b << "Reproduce:\n\n```sh\n#{r.repro}\n```\n\n" unless r.repro.empty?
@@ -140,15 +151,10 @@ module Flakegate
 
     private
 
-    # needs_details reports whether a test gets a details section: it failed,
-    # errored or left threads running.
-    sig { params(r: Runner::Result).returns(T::Boolean) }
-    def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive?
-
     # sorted_bad lists failing, flaky, errored and leaking tests first, keeping the order within each group.
     sig { params(rs: T::Array[Runner::Result]).returns(T::Array[Runner::Result]) }
     def sorted_bad(rs)
-      bad, good = rs.partition { |r| needs_details(r) }
+      bad, good = rs.partition { |r| Format.needs_details(r) }
       bad + good
     end
 
@@ -164,9 +170,18 @@ module Flakegate
   module Format
     # LEAK_ADVICE says how to stop a test leaving threads running.
     LEAK_ADVICE = "stop every thread the test starts before it returns: join it, or signal it to stop through a Queue or a flag"
+    # STATE_ADVICE says how to stop a test leaving shared state changed.
+    STATE_ADVICE = "restore what it changes in teardown or an after hook (env vars, globals, class settings, caches), " \
+                   "undo time travel (travel_back, Timecop.return), and create database rows inside the test's transaction; " \
+                   "a later test that depends on it fails only after this one"
 
     class << self
       extend T::Sig
+
+      # needs_details reports whether a test gets a details section: it failed,
+      # errored, left threads running or left state changed.
+      sig { params(r: Runner::Result).returns(T::Boolean) }
+      def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive? || r.state_left.any?
 
       # order_title says which test fails after which, e.g. "Order totals (spec/a_spec.rb:9) fails after Cart (spec/b_spec.rb:4)".
       sig { params(d: Runner::OrderDep).returns(String) }
@@ -194,11 +209,12 @@ module Flakegate
       end
 
       # verdict says what the runs show about how often the test fails, and
-      # whether it leaves threads running.
+      # whether it leaves threads running or state changed.
       sig { params(r: Runner::Result).returns(String) }
       def verdict(r)
         v = fail_verdict(r)
         v += "; leaves threads running" if r.leaked.positive?
+        v += "; leaves state changed" if r.state_left.any?
         v
       end
 
