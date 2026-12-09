@@ -28,6 +28,8 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    with a timeout) get a bigger share of the budget, as do tests your branch
    changes or adds. A flaky test keeps running until a cause stands out,
    rather than stopping at its first few failures.
+   Test files run in parallel on half the CPUs; rounds under CPU stress run
+   alone, so "busy machine" still means busy because of flakegate.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was
@@ -86,6 +88,7 @@ Common options:
 | `-leaks=false` | Don't report threads tests leave running |
 | `-state=false` | Don't report shared state tests leave changed |
 | `-trace=false` | Don't rerun flaky tests with line tracing |
+| `-parallel 4` | How many test files to run at once (default: half the CPUs) |
 | `-order=false` | Don't look for tests that fail after another test |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |

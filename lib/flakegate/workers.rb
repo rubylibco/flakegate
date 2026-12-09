@@ -3,6 +3,7 @@
 
 require "fileutils"
 require "json"
+require "monitor"
 require "socket"
 require "tempfile"
 require "tmpdir"
@@ -344,6 +345,9 @@ module Flakegate
         @preloaders = T.let({}, T::Hash[PreloadKey, Preloader])
         @started = T.let(0, Integer)
         @preload_failures = T.let([], T::Array[String])
+        # run_budget's lanes share one Workers: get, fresh, release and close
+        # hold this, and a preloader's socket is used by one fork at a time.
+        @lock = T.let(Monitor.new, Monitor)
       end
 
       # get returns the worker for tests in file under scope, starting it if
@@ -352,7 +356,53 @@ module Flakegate
         params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String]),
                cancel: T.nilable(Cancel)).returns(Worker)
       end
-      def get(dir, file, scope, tests, ruby, cancel: nil)
+      def get(dir, file, scope, tests, ruby, cancel: nil) = @lock.synchronize { get_locked(dir, file, scope, tests, ruby, cancel) }
+
+      # fresh starts a worker that runs fw's tests in group, a directory,
+      # together, for one call: each call gets a new process, so no run leaves
+      # state behind for the next. The caller closes it.
+      sig do
+        params(dir: String, group: String, fw: Symbol, ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(Worker)
+      end
+      def fresh(dir, group, fw, ruby, cancel: nil)
+        @lock.synchronize do
+          ruby_cmd = ruby || Runner.ruby_command(dir)
+          @started += 1
+          preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(group, "order") ||
+            Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => group, "scope" => "order")], dir)
+        end
+      end
+
+      # release ends the workers that run tests alone, as they serve nothing
+      # else once those tests are done. Workers for the whole file stay, for
+      # the file's other tests.
+      sig { params(dir: String, file: String, tests: T::Array[String]).void }
+      def release(dir, file, tests)
+        done = @lock.synchronize do
+          keys = @by_key.keys.select { |k| k[0] == dir && k[1] == file && k[2] == Scope::Alone.serialize && k[3] == tests.sort }
+          keys.map { |k| @by_key.delete(k) }
+        end
+        done.each { |w| w&.close } # outside the lock: closing waits for the process to exit
+      end
+
+      # close ends every worker and preloader.
+      sig { void }
+      def close
+        @lock.synchronize do
+          @by_key.each_value(&:close)
+          @by_key.clear
+          @preloaders.each_value(&:close)
+          @preloaders.clear
+        end
+      end
+
+      private
+
+      sig do
+        params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String]),
+               cancel: T.nilable(Cancel)).returns(Worker)
+      end
+      def get_locked(dir, file, scope, tests, ruby, cancel)
         key = [dir, file, scope.serialize, scope == Scope::Alone ? tests.sort : [], ruby]
         w = @by_key[key]
         return w if w&.alive?
@@ -365,42 +415,6 @@ module Flakegate
         @started += 1
         @by_key[key] = w
       end
-
-      # fresh starts a worker that runs fw's tests in group, a directory,
-      # together, for one call: each call gets a new process, so no run leaves
-      # state behind for the next. The caller closes it.
-      sig do
-        params(dir: String, group: String, fw: Symbol, ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel)).returns(Worker)
-      end
-      def fresh(dir, group, fw, ruby, cancel: nil)
-        ruby_cmd = ruby || Runner.ruby_command(dir)
-        @started += 1
-        preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(group, "order") ||
-          Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => group, "scope" => "order")], dir)
-      end
-
-      # release ends the workers that run tests alone, as they serve nothing
-      # else once those tests are done. Workers for the whole file stay, for
-      # the file's other tests.
-      sig { params(dir: String, file: String, tests: T::Array[String]).void }
-      def release(dir, file, tests)
-        @by_key.delete_if do |key, w|
-          done = key[0] == dir && key[1] == file && key[2] == Scope::Alone.serialize && key[3] == tests.sort
-          w.close if done
-          done
-        end
-      end
-
-      # close ends every worker and preloader.
-      sig { void }
-      def close
-        @by_key.each_value(&:close)
-        @by_key.clear
-        @preloaders.each_value(&:close)
-        @preloaders.clear
-      end
-
-      private
 
       # preloader returns the preloader for fw's tests in dir, starting it on
       # first use, or nil if preloading is off or did not work there.

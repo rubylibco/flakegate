@@ -53,6 +53,7 @@ module Flakegate
                                         "to find tests that fail after another test (spends a quarter of -budget)")
         fs.define("base-check", :bool, true, "rerun tests that fail on the base commit too; a test that fails as often there " \
                                              "does not fail the run (spends up to -budget more, only when a test fails)")
+        fs.define("parallel", :int, default_parallel, "how many test files to run at once (rounds under CPU stress run alone)")
         fs.define("preload", :bool, true, "load the test helpers once and fork each test's process from that; turn off if the app breaks when forked")
         fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
         fs.define("ruby", :string, "", "command that runs Ruby in the project (default \"bundle exec ruby\" with a Gemfile, else ruby)")
@@ -125,7 +126,8 @@ module Flakegate
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
               total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz")), ruby: ruby,
-              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace")
+              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"),
+              parallel: [fs.int("parallel"), 1].max
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
               begin
@@ -205,6 +207,11 @@ module Flakegate
           stop.call
         end
       end
+
+      # default_parallel is half the CPUs, so calm rounds stay calm enough to
+      # compare with rounds under stress.
+      sig { returns(Integer) }
+      def default_parallel = [Runner.cpus / 2, 1].max
 
       # conditions are the settings budget runs rotate through: the test alone,
       # the test with the rest of its file in a random order, and optionally
