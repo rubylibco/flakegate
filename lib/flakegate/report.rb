@@ -108,6 +108,11 @@ module Flakegate
         if r.tallies.size > 1
           b << "By condition: #{r.tallies.map { |t| "#{t.condition}: #{t.fails}/#{t.passes + t.fails} failed" }.join(" · ")}\n\n"
         end
+        if r.suspects.any?
+          b << "Where failing runs differ from passing ones:\n\n```text\n"
+          r.suspects.each { |l| b << "#{l}\n" }
+          b << "```\n\n"
+        end
         if r.first_failure&.any?
           b << "First failure:\n\n```text\n"
           Array(r.first_failure).each { |l| b << "#{l.strip}\n" }

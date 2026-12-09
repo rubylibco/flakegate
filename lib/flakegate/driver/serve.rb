@@ -3,6 +3,7 @@
 
 require "json"
 require_relative "state"
+require_relative "trace"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -18,6 +19,7 @@ module Flakegate
   #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
   #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
+  #   {"op":"run",...,"trace":true}                       and report the project's lines some runs execute and others do not
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
   #
@@ -31,6 +33,7 @@ module Flakegate
   #   {"event":"timing","seconds":1.25}
   #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
   #   {"event":"state","changes":["ENV[\"API_URL\"] was set", "Cart.@@tax changed from 0.2 to 0.25"]}
+  #   {"event":"lines","fails":3,"passes":27,"lines":[["app/models/cart.rb",42,3,0], ...]}  (path, line, failing and passing runs that ran it)
   #   {"event":"pass","test":"./spec/a_spec.rb[1:2]","file":"spec/a_spec.rb","line":7,"name":"A works"}  (shuffle, in run order)
   #   {"event":"done"}
   #   {"event":"error","message":"loading spec/order_spec.rb: NameError: ..."}
@@ -125,6 +128,7 @@ module Flakegate
       # so later runs would show no change.
       check_state = cmd["state"] && !@ran[wanted.keys.sort]
       state_seconds = 0.0 # time spent taking snapshots, left out of the timing
+      tracer = cmd["trace"] ? LineTrace.new : nil
       leak_runs = 0
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
@@ -138,12 +142,18 @@ module Flakegate
           state_before = State.snapshot(modules)
           state_seconds += Process.clock_gettime(Process::CLOCK_MONOTONIC) - t
         end
+        outcomes = []
+        tracer.start if tracer
         adapter.run_once(wanted.keys, run_seed) do |key, outcome, output|
+          outcomes << outcome if wanted.key?(key)
           (wanted[key] || []).each do |test|
             ev = { "event" => outcome.to_s, "test" => test }
             ev.merge!("seed" => run_seed, "output" => output) if outcome == :fail
             events.emit(ev)
           end
+        end
+        if tracer
+          tracer.stop(outcomes.include?(:fail) ? :fail : outcomes.include?(:pass) ? :pass : :skip) # rubocop:disable Style/NestedTernaryOperator
         end
         if state_before
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -161,6 +171,7 @@ module Flakegate
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - state_seconds, 0.0].max)
       report_leaks(events, before, leak_runs) if leak_runs.positive?
+      events.emit(tracer.event) if tracer
     end
     @ran = {} # tests (by keys) run in this process: threads they start first time may be a library's
 

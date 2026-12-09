@@ -107,6 +107,13 @@ class ReportTest < Minitest::Test
     assert_operator got.index("ATest#test_a"), :<, got.index("test_b")
   end
 
+  def test_markdown_report_suspects
+    r = Runner::Result.new(file: "test/a_test.rb", test: "test_a", name: "ATest#test_a", passes: 36, fails: 4,
+                           suspects: ["app/a.rb:16 runs only when it fails (in 4 of 4 failing runs, 0 of 36 passing)"])
+    got = MdReport.new(results: [r]).to_s
+    assert_includes got, "Where failing runs differ from passing ones:\n\n```text\napp/a.rb:16 runs only when it fails (in 4 of 4"
+  end
+
   def test_markdown_report_order
     victim = Runner::GroupTest.new(key: "./spec/cache_spec.rb[1:1]", file: "spec/cache_spec.rb", line: 4, name: "Cache starts empty")
     polluter = Runner::GroupTest.new(key: "./spec/user_spec.rb[1:2]", file: "spec/user_spec.rb", line: 9, name: "User caches admin")

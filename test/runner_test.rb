@@ -108,6 +108,32 @@ class RunnerTest < Minitest::Test
     assert_equal [[], []], [off.state_left, file.state_left]
   end
 
+  # Traced, a flaky test's failing runs show the branch they take.
+  def test_run_traces_where_failing_runs_differ
+    r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: "#{FIXTURES}/branchy/branchy_test.rb", tests: ["test_branchy"],
+                                                    count: 60, trace: true)).first)
+    assert_equal "flaky", r.status, "#{r.fails}/#{r.runs} failed"
+    assert_equal 2, r.suspects.size, r.suspects.join("\n")
+    assert_match %r{\Atest/fixtures/branchy/branchy_test.rb:16 runs only when it fails \(in (\d+) of \1 failing runs, 0 of \d+ passing\)\z},
+                 r.suspects[0]
+    assert_match %r{\Atest/fixtures/branchy/branchy_test.rb:18 runs only when it passes }, r.suspects[1]
+  end
+
+  def test_suspects
+    lines = [
+      ["app/a.rb", 10, 4, 0], ["app/a.rb", 11, 4, 0], ["app/a.rb", 12, 4, 1], # a range, then a line that runs once when passing
+      ["app/b.rb", 5, 0, 20], # runs only when it passes
+      ["app/c.rb", 7, 1, 10], # tells little
+    ]
+    want = [
+      "app/a.rb:10-11 runs only when it fails (in 4 of 4 failing runs, 0 of 20 passing)",
+      "app/a.rb:12 runs mostly when it fails (in 4 of 4 failing runs, 1 of 20 passing)",
+      "app/b.rb:5 runs only when it passes (in 0 of 4 failing runs, 20 of 20 passing)",
+    ]
+    assert_equal want, Runner.suspects(4, 20, lines)
+    assert_empty Runner.suspects(1, 20, lines) # one failure is not enough to compare
+  end
+
   # A thread left running is reported with where it waits and who started
   # it; one that is still finishing, or that the test waits for, is not.
   def test_run_reports_leaked_threads

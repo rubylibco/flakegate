@@ -48,6 +48,7 @@ module Flakegate
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("state", :bool, true, "report shared state a test leaves changed after it ends: env vars, globals, " \
                                         "class variables, mutable constants, the clock, the time zone and database rows")
+        fs.define("trace", :bool, true, "rerun a flaky test with line tracing, to find the lines that run only when it fails")
         fs.define("order", :bool, true, "also run the tests in each test's directory together in shuffled orders, " \
                                         "to find tests that fail after another test (spends a quarter of -budget)")
         fs.define("base-check", :bool, true, "rerun tests that fail on the base commit too; a test that fails as often there " \
@@ -124,7 +125,7 @@ module Flakegate
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
               total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz")), ruby: ruby,
-              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state")
+              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace")
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
               begin
@@ -285,6 +286,10 @@ module Flakegate
         end
         if r.tallies.size > 1
           w.puts "  by condition: #{r.tallies.map { |t| "#{t.condition} #{t.fails}/#{t.passes + t.fails} failed" }.join(", ")}"
+        end
+        if r.suspects.any?
+          w.puts "  where failing runs differ:"
+          r.suspects.each { |l| w.puts "    #{l}" }
         end
         if r.first_failure&.any?
           w.puts "  first failure:"

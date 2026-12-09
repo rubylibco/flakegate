@@ -31,6 +31,7 @@ it applies at all, and note the decision here.
 | `internal/runner/order.go` | `lib/flakegate/order.rb` (`OrderDep`, `Order`, `find_order_deps`, `check`, `fails_with`, `run_once`, `GroupRun` for `pkgRun`): see "Order check" |
 | `internal/runner/failure.go` | `lib/flakegate/failure.rb` (`failure_lines`, `MAX_FAILURE_LINES`): see "Failure lines" |
 | (none) | `lib/flakegate/driver/state.rb` (`State.snapshot`, `diff`), `Result#state_left`: see "State left changed" |
+| (none) | `lib/flakegate/driver/trace.rb` (`LineTrace`), `Runner.localize`, `Runner.suspects`: see "Where failing runs differ" |
 | `internal/runner/leak.go` | `lib/flakegate/driver/serve.rb` (`report_leaks`, `thread_stack`, `ThreadOrigin`), `Runner.run` (the `leaks` event): see "Leaks" |
 | `internal/diagnose/diagnose.go` | `lib/flakegate/diagnose.rb` (`explain`, `compare`, `worse`, `binom_cdf`) |
 | `flag` package | `lib/flakegate/flags.rb` (same flag syntax and usage output) |
@@ -150,6 +151,13 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   after `DIAGNOSE_RUNS_PER_CONDITION`. Both apply to Go as they are (its
   risks would be `time.Sleep`, `time.Now`, `math/rand`, goroutines and
   `net`); carry them over, then drop this note.
+- **Where failing runs differ (not yet in Go).** After the rounds, a flaky
+  test gets one more call with `"trace": true` under the condition it fails
+  most under (`Runner.localize`); the driver's `LineTrace` (TracePoint, since
+  `Coverage` misses files loaded before it starts) counts the failing and
+  passing runs that executed each project line, and `Runner.suspects` ranks
+  them by Ochiai into `Result#suspects`. Go could do the same with
+  `-coverprofile` per run; carry it over, then drop this note.
 - **Drivers run on the project's Ruby,** which may be older than flakegate's
   3.3, so they keep to Ruby 2.6 syntax and methods; CI checks them on 2.7.
 - **Test names.** A test is `FILE:LINE`, `FILE:name` or an RSpec id, since Ruby
