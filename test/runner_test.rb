@@ -229,6 +229,20 @@ class RunnerTest < Minitest::Test
     workers&.close
   end
 
+  # A target's share of the budget follows its weight.
+  def test_run_budget_weights_shares
+    workers = Runner::Workers.new
+    results, = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/slow/slow_test.rb", test: "test_a"),
+       Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/slow/slow_test.rb", test: "test_b", weight: 3.0)],
+      Runner::Budget.new(total: 3.0, max_runs: 100_000, workers: workers)
+    )
+    light, heavy = results.map(&:runs)
+    assert_operator T.must(heavy), :>, 2 * T.must(light), "runs: #{light} vs #{heavy}"
+  ensure
+    workers&.close
+  end
+
   # Workers keep each test process for later rounds: one per test alone, and
   # one for the whole file, which also lists the tests.
   def test_run_budget_reuses_processes

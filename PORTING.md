@@ -142,6 +142,14 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
 - **Budgeting.** Starting Ruby and loading the app costs far more than starting
   a cached Go test binary, so `run_for` measures that cost separately from the
   time per run (the drivers report their in-process time) and sizes rounds by both.
+- **Weighted shares and diagnosing longer (not yet in Go).** `Changes.find`
+  gives each test `risks` (`RISKS`, matched in its code and the hooks, lets
+  and helpers it uses) and a `weight`, and `run_budget` splits the time left
+  by weight instead of equally. A flaky test stops after
+  `MIN_RUNS_PER_CONDITION` only once `Diagnose.explain` names a cause, else
+  after `DIAGNOSE_RUNS_PER_CONDITION`. Both apply to Go as they are (its
+  risks would be `time.Sleep`, `time.Now`, `math/rand`, goroutines and
+  `net`); carry them over, then drop this note.
 - **Drivers run on the project's Ruby,** which may be older than flakegate's
   3.3, so they keep to Ruby 2.6 syntax and methods; CI checks them on 2.7.
 - **Test names.** A test is `FILE:LINE`, `FILE:name` or an RSpec id, since Ruby
