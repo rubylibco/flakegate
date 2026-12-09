@@ -85,6 +85,7 @@ Common options:
 | `-budget 2m` | How long to spend running tests |
 | `-leaks=false` | Don't report threads tests leave running |
 | `-state=false` | Don't report shared state tests leave changed |
+| `-trace=false` | Don't rerun flaky tests with line tracing |
 | `-order=false` | Don't look for tests that fail after another test |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
@@ -141,6 +142,19 @@ can change shared state or make them fail. The report shows where the thread
 is stuck and where the test started it. Leaks don't change the exit code. A
 test is checked for them when it runs alone, so another test's threads are
 not blamed on it.
+
+When a test is flaky, flakegate reruns it a little longer with line tracing,
+under the condition it fails most under, and compares the lines of your
+project that failing runs execute with those passing runs do. A line that
+runs only when the test fails, or only when it passes, is usually where it
+goes wrong: the branch that reads a stale cache, the retry that never ran.
+
+```
+CartTest#test_add_item flaky
+  where failing runs differ:
+    app/models/cart.rb:42-43 runs only when it fails (in 5 of 5 failing runs, 0 of 37 passing)
+    app/models/cart.rb:45 runs only when it passes (in 0 of 5 failing runs, 37 of 37 passing)
+```
 
 flakegate also reports tests that leave shared state changed after they
 end, even when they pass. A test that sets an env var, a global, a class

@@ -100,6 +100,9 @@ module Flakegate
       # Shared state its first run in a process left changed, e.g. "ENV[\"API_URL\"] was set".
       # Empty when it left none or was not checked.
       prop :state_left, T::Array[String], default: []
+      # Where the failing runs went differently from the passing ones, from
+      # rerunning a flaky test with line tracing; see Runner.suspects.
+      prop :suspects, T::Array[String], default: []
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -158,6 +161,7 @@ module Flakegate
           self.leak = other.leak
         end
         self.state_left = other.state_left if state_left.empty?
+        self.suspects = other.suspects if suspects.empty?
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -187,6 +191,7 @@ module Flakegate
       const :workers, T.nilable(Workers) # keep the test process for later calls; nil means one process per call
       const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone, from its second run
       const :state, T::Boolean, default: false # report shared state the test leaves changed; checked for one test run alone, on its first run in its process
+      const :trace, T::Boolean, default: false # trace the project's lines each run executes, to set Result#suspects
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -211,6 +216,7 @@ module Flakegate
       const :workers, T.nilable(Workers) # keep each test process for later rounds; nil means one process per round
       const :leaks, T::Boolean, default: false # report threads tests leave running
       const :state, T::Boolean, default: false # report shared state tests leave changed
+      const :trace, T::Boolean, default: false # rerun a flaky test with line tracing to find where failing runs differ
     end
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
@@ -222,6 +228,17 @@ module Flakegate
     # a flaky test whose cause is still unknown stops: a rare failure needs
     # more runs before one condition stands out.
     DIAGNOSE_RUNS_PER_CONDITION = 100
+
+    # TRACE_FAILS is how many failures the traced round of a flaky test aims for.
+    TRACE_FAILS = 4
+    # MAX_TRACE_RUNS caps the runs in the traced round.
+    MAX_TRACE_RUNS = 300
+    # TRACE_SLOWDOWN is about how much slower a run is with line tracing.
+    TRACE_SLOWDOWN = 5
+    # MIN_SUSPECT_SCORE is the Ochiai score a line needs to be a suspect.
+    MIN_SUSPECT_SCORE = 0.8
+    # MAX_SUSPECTS caps the suspects of each kind: running only in failing runs, and only in passing ones.
+    MAX_SUSPECTS = 3
 
     # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
     MAX_LEAK_LINES = 12
@@ -266,6 +283,7 @@ module Flakegate
         alone = cond.scope == Scope::Alone && opts.tests.size == 1
         command["leaks"] = true if opts.leaks && alone
         command["state"] = true if opts.state && alone # likewise for state left changed
+        command["trace"] = true if opts.trace
         command["tz"] = other_date_zone if cond.tz
         out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
@@ -302,6 +320,10 @@ module Flakegate
             r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
           end
           r.state_left = Array(state["changes"]).map(&:to_s) if state
+          if (lines = out.events.find { |ev| ev["event"] == "lines" })
+            r.suspects = suspects(lines["fails"].to_i, lines["passes"].to_i,
+                                  Array(lines["lines"]).map { |path, line, f, p| [path.to_s, line.to_i, f.to_i, p.to_i] })
+          end
           r
         end
         missing = results.select { |r| r.runs.zero? && r.skips.zero? }
@@ -313,6 +335,37 @@ module Flakegate
         end
 
         results
+      end
+
+      # suspects names the lines where failing runs went differently from
+      # passing ones: lines that ran in (nearly) every failing run and in few
+      # passing ones, then lines that ran in (nearly) every passing run and in
+      # few failing ones, as a failure can come from a branch not taken. Each
+      # line is scored with Ochiai, the strongest of the usual spectrum-based
+      # fault localization formulas (Abreu et al., 2006): for a failing-run
+      # line, f / sqrt(fails * (f + p)), where f and p are the failing and
+      # passing runs that ran it. Lines in a row with the same counts are
+      # named as one range. It needs at least two runs of each kind.
+      sig do
+        params(fails: Integer, passes: Integer, lines: T::Array[[String, Integer, Integer, Integer]]).returns(T::Array[String])
+      end
+      def suspects(fails, passes, lines)
+        return [] if fails < 2 || passes < 2
+
+        fail_side = lines.select { |_, _, f, p| f >= 2 && ochiai(f, fails, p) >= MIN_SUSPECT_SCORE }
+        pass_side = lines.select { |_, _, f, p| p >= 2 && ochiai(p, passes, f) >= MIN_SUSPECT_SCORE }
+        fail_lines = ranges(fail_side).sort_by { |r| [-ochiai(r[3], fails, r[4]), r] }.first(MAX_SUSPECTS)
+        pass_lines = ranges(pass_side).sort_by { |r| [-ochiai(r[4], passes, r[3]), r] }.first(MAX_SUSPECTS)
+        fail_lines.map { |r| suspect(r, r[4].zero? ? "only when it fails" : "mostly when it fails", fails, passes) } +
+          pass_lines.map { |r| suspect(r, r[3].zero? ? "only when it passes" : "mostly when it passes", fails, passes) }
+      end
+
+      # suspect describes a range of lines from ranges.
+      sig { params(r: [String, Integer, Integer, Integer, Integer], when_: String, fails: Integer, passes: Integer).returns(String) }
+      def suspect(r, when_, fails, passes)
+        path, first, last, f, p = r
+        where = first == last ? "#{path}:#{first}" : "#{path}:#{first}-#{last}"
+        "#{where} runs #{when_} (in #{f} of #{fails} failing runs, #{p} of #{passes} passing)"
       end
 
       # missing returns which of tests are not in file, after loading it without
@@ -448,7 +501,7 @@ module Flakegate
           round_budget = (share - (now - start)) / n if ci.zero? # a new cycle: split what is left evenly
           left = share - (now - start)
           one = T.must(per_run[ci]) + T.must(overhead[ci]) # time for a round of one run
-          return if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
+          break if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
 
           round += 1
           count = 1 # first run under a condition measures it, and how long loading takes
@@ -457,7 +510,7 @@ module Flakegate
           end
           count = [count, cap_per - T.must(runs[ci])].min
           if count < 1
-            return if all_at(runs, cap_per)
+            break if all_at(runs, cap_per)
 
             next
           end
@@ -481,21 +534,79 @@ module Flakegate
           total.add(r)
 
           if total.status == "skipped"
-            return # it skips itself here, e.g. needs an env var; rerunning shows nothing
+            break # it skips itself here, e.g. needs an env var; rerunning shows nothing
           elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero?
-            return
+            break
           elsif total.status == "flaky" && all_at(runs, [MIN_RUNS_PER_CONDITION, cap_per].min) && Diagnose.explain(total)&.cause != "unknown"
-            return # flaky, every condition has had enough runs to compare, and the cause stands out
+            break # flaky, every condition has had enough runs to compare, and the cause stands out
           elsif total.status == "flaky" && all_at(runs, [DIAGNOSE_RUNS_PER_CONDITION, cap_per].min)
-            return # flaky, and no cause stood out after many runs
+            break # flaky, and no cause stood out after many runs
           elsif all_at(runs, cap_per)
-            return
+            break
           end
         end
+        return unless b.trace && total.status == "flaky"
+
+        # What is left of the share, but at least a quarter of it: where a
+        # flaky test goes wrong is worth more than more runs of the tests after it.
+        localize(total, t, [share - (now - start), share / 4].max, b, conditions, per_run, cancel)
       end
 
       sig { params(runs: T::Array[Integer], n: Integer).returns(T::Boolean) }
       def all_at(runs, n) = runs.all? { |r| r >= n }
+
+      # localize reruns a flaky test with line tracing, under the condition it
+      # failed most under, for about enough runs to see TRACE_FAILS failures,
+      # within seconds, and sets total.suspects from them. per_run is the
+      # seconds a run took under each condition, untraced.
+      sig do
+        params(total: Result, t: Target, seconds: Float, b: Budget, conditions: T::Array[Condition], per_run: T::Array[Float],
+               cancel: T.nilable(Cancel)).void
+      end
+      def localize(total, t, seconds, b, conditions, per_run, cancel)
+        ci = conditions.each_index.max_by do |i|
+          tally = total.tallies.find { |x| x.condition == conditions[i] }
+          tally ? tally.fails.to_f / [tally.passes + tally.fails, 1].max : 0.0
+        end
+        cond = T.must(conditions[T.must(ci)])
+        tally = T.must(total.tallies.find { |x| x.condition == cond })
+        rate = tally.fails.to_f / (tally.passes + tally.fails)
+        count = [(TRACE_FAILS / rate).ceil, 10].max
+        affordable = (seconds / [TRACE_SLOWDOWN * T.must(per_run[T.must(ci)]), 1e-6].max).to_i
+        count = [count, affordable, MAX_TRACE_RUNS].min # past max_runs: these runs are for the diagnosis
+        return if count < 4
+
+        r = T.must(run(Options.new(
+          dir: t.dir, file: t.file, tests: [t.test], count: count, condition: cond, ruby: b.ruby, cancel: cancel,
+          workers: b.workers, trace: true, timeout: [2 * seconds, 60.0].max
+        )).first)
+        total.add(r)
+      rescue Error
+        nil # the runs so far stand; tracing only adds detail
+      end
+
+      # ochiai scores a line that ran in hit of the runs of one kind (total of
+      # them) and in other runs of the other kind.
+      sig { params(hit: Integer, total: Integer, other: Integer).returns(Float) }
+      def ochiai(hit, total, other) = hit / Math.sqrt(total * (hit + other).to_f)
+
+      # ranges joins lines in a row in one file with the same counts:
+      # [path, first, last, failing runs, passing runs].
+      sig do
+        params(lines: T::Array[[String, Integer, Integer, Integer]]).returns(T::Array[[String, Integer, Integer, Integer, Integer]])
+      end
+      def ranges(lines)
+        out = T.let([], T::Array[[String, Integer, Integer, Integer, Integer]])
+        lines.sort.each do |path, line, f, p|
+          last = out.last
+          if last && last[0] == path && last[2] == line - 1 && last[3] == f && last[4] == p
+            last[2] = line
+          else
+            out << [path, line, line, f, p]
+          end
+        end
+        out
+      end
 
       # Output is what a driver did for one call.
       class Output < T::Struct
