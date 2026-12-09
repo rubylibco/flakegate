@@ -42,31 +42,41 @@ module Flakegate
       # Switch threads at random lines, delay thread starts and stretch sleeps
       # (see driver/chaos.rb), so races and fixed waits fail now. Ruby only.
       const :chaos, T::Boolean, default: false
+      # Shuffle results whose order nothing promises (SQL with no ORDER BY,
+      # Dir.children; see driver/unordered.rb). Ruby only.
+      const :unordered, T::Boolean, default: false
 
       sig { returns(String) }
-      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos)].compact.join(",")
+      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered)].compact.join(",")
+
+      # probe is whether the condition shows a fault in a few runs if it shows
+      # it at all: what it changes is the same every run (the date, an order
+      # that does not hold), unlike timing. It gets at most PROBE_RUNS runs.
+      sig { returns(T::Boolean) }
+      def probe = tz || unordered
 
       sig { params(other: T.untyped).returns(T::Boolean) }
       def ==(other)
         return false unless other.is_a?(Condition)
 
-        other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos
+        other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos && other.unordered == unordered
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress, tz, chaos].hash
+      def hash = [scope, stress, tz, chaos, unordered].hash
 
       # parse reads a condition as to_s writes it, e.g. "alone", "file,stress", "alone,tz" or "alone,chaos".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        if scope.nil? || (rest - %w[stress tz chaos]).any?
-          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz or ,chaos"
+        if scope.nil? || (rest - %w[stress tz chaos unordered]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos or ,unordered"
         end
 
-        new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"))
+        new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"),
+            unordered: rest.include?("unordered"))
       end
     end
 
@@ -282,6 +292,9 @@ module Flakegate
     # MIN_RUNS_PER_CONDITION is how many runs each condition gets before a flaky
     # test stops, so the report can say which conditions it fails under.
     MIN_RUNS_PER_CONDITION = 20
+    # PROBE_RUNS caps the runs of a probe condition (Condition#probe), whose
+    # time goes to the others once it has them.
+    PROBE_RUNS = 30
     # DIAGNOSE_RUNS_PER_CONDITION is how many runs each condition gets before
     # a flaky test whose cause is still unknown stops: a rare failure needs
     # more runs before one condition stands out.
@@ -344,6 +357,7 @@ module Flakegate
         command["trace"] = true if opts.trace
         command["tz"] = other_date_zone if cond.tz
         command["chaos"] = true if cond.chaos
+        command["unordered"] = true if cond.unordered
         out = call(opts, command)
         by_test = opts.tests.to_h { |t| [t, Result.new(file: opts.file, test: t)] }
         seconds = out.events.select { |ev| ev["event"] == "timing" }.sum(0.0) { |ev| ev["seconds"].to_f }
@@ -589,6 +603,7 @@ module Flakegate
       def run_for(total, t, share, b, conditions, cancel, gate = Gate.new)
         n = conditions.size
         cap_per = [b.max_runs / n, 1].max # runs allowed per condition, so the total stays within max_runs
+        caps = conditions.map { |c| c.probe ? [PROBE_RUNS, cap_per].min : cap_per }
         per_run = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds per run under each condition; 0 = not yet
         overhead = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds to start the test process and load the tests
         runs = T.let(Array.new(n, 0), T::Array[Integer])
@@ -597,7 +612,10 @@ module Flakegate
         round = 0
         loop do
           ci = round % n
-          round_budget = (share - (now - start)) / n if ci.zero? # a new cycle: split what is left evenly
+          if ci.zero? # a new cycle: split what is left evenly between the conditions still running
+            active = runs.each_index.count { |i| T.must(runs[i]) < T.must(caps[i]) }
+            round_budget = (share - (now - start)) / [active, 1].max
+          end
           left = share - (now - start)
           one = T.must(per_run[ci]) + T.must(overhead[ci]) # time for a round of one run
           break if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
@@ -607,9 +625,9 @@ module Flakegate
           if T.must(per_run[ci]).positive?
             count = [1, ((round_budget - T.must(overhead[ci])) / T.must(per_run[ci])).to_i].max
           end
-          count = [count, cap_per - T.must(runs[ci])].min
+          count = [count, T.must(caps[ci]) - T.must(runs[ci])].min
           if count < 1
-            break if all_at(runs, cap_per)
+            break if all_at(runs, caps, cap_per)
 
             next
           end
@@ -618,12 +636,12 @@ module Flakegate
           rs, took = through(gate, cond) do
             round_start = now
             [run(Options.new(
-            dir: t.dir, file: t.file, tests: [t.test], count: count,
-            condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
-            leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
-            state: b.state && total.state_left.empty?,
-            timeout: [2 * share, 60.0].max # a hung test should not run forever
-          )), now - round_start]
+              dir: t.dir, file: t.file, tests: [t.test], count: count,
+              condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
+              leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
+              state: b.state && total.state_left.empty?,
+              timeout: [2 * share, 60.0].max # a hung test should not run forever
+            )), now - round_start]
           end
           # On cancel run raises Cancelled, dropping this round: the test killed
           # mid-run may show as a failure it never had.
@@ -638,11 +656,11 @@ module Flakegate
             break # it skips itself here, e.g. needs an env var; rerunning shows nothing
           elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero?
             break
-          elsif total.status == "flaky" && all_at(runs, [MIN_RUNS_PER_CONDITION, cap_per].min) && Diagnose.explain(total)&.cause != "unknown"
+          elsif total.status == "flaky" && all_at(runs, caps, MIN_RUNS_PER_CONDITION) && Diagnose.explain(total)&.cause != "unknown"
             break # flaky, every condition has had enough runs to compare, and the cause stands out
-          elsif total.status == "flaky" && all_at(runs, [DIAGNOSE_RUNS_PER_CONDITION, cap_per].min)
+          elsif total.status == "flaky" && all_at(runs, caps, DIAGNOSE_RUNS_PER_CONDITION)
             break # flaky, and no cause stood out after many runs
-          elsif all_at(runs, cap_per)
+          elsif all_at(runs, caps, cap_per)
             break
           end
         end
@@ -653,8 +671,9 @@ module Flakegate
         localize(total, t, [share - (now - start), share / 4].max, b, conditions, per_run, cancel, gate)
       end
 
-      sig { params(runs: T::Array[Integer], n: Integer).returns(T::Boolean) }
-      def all_at(runs, n) = runs.all? { |r| r >= n }
+      # all_at reports whether every condition has n runs, or its cap if lower.
+      sig { params(runs: T::Array[Integer], caps: T::Array[Integer], n: Integer).returns(T::Boolean) }
+      def all_at(runs, caps, n) = runs.each_index.all? { |i| T.must(runs[i]) >= [n, T.must(caps[i])].min }
 
       # localize reruns a flaky test with line tracing, under the condition it
       # failed most under, for about enough runs to see TRACE_FAILS failures,
@@ -767,7 +786,7 @@ module Flakegate
                     ["#{bundle}ruby -Itest #{opts.file}", "--seed #{seed}"]
                   end
                 else
-                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond.stress || cond.tz || cond.chaos)]
+                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond != Condition.new)]
                 end
         parts.unshift("flakegate stress --") if cond.stress && cond.scope == Scope::WithFile
         parts.join(" ")

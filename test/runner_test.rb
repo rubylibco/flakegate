@@ -148,6 +148,50 @@ class RunnerTest < Minitest::Test
     assert_equal "stable", T.must(locked).status
   end
 
+  # With unordered results shuffled, a test that assumes Dir.children's
+  # order fails; one that sorts does not.
+  def test_run_unordered_condition
+    file = "#{FIXTURES}/unordered/listing_test.rb"
+    shuffled = Runner::Condition.new(unordered: true)
+    assumes, = Runner.run(run_opts(file: file, tests: ["test_first_entry"], count: 20, condition: shuffled))
+    sorted, = Runner.run(run_opts(file: file, tests: ["test_sorted"], count: 20, condition: shuffled))
+    assert_operator T.must(assumes).fails, :>, 0
+    assert_equal "stable", T.must(sorted).status, Array(T.must(sorted).first_failure).join("\n")
+  end
+
+  # In a project with ActiveRecord, queries with no ORDER BY come back
+  # shuffled, find_by included; ordered and DISTINCT queries are left alone.
+  # Needs test/fixtures/ar's own bundle: `bundle install` there.
+  def test_run_unordered_active_record
+    dir = File.join(ROOT, FIXTURES, "ar")
+    installed = Bundler.with_unbundled_env { system("bundle", "check", chdir: dir, out: File::NULL, err: File::NULL) }
+    flunk "#{dir}'s bundle is not installed" if !installed && ENV["FLAKEGATE_AR"] # CI installs it
+    skip "bundle install in #{dir} to run it" unless installed
+
+    got = Bundler.with_unbundled_env do
+      %w[test_find_by_assumes_order test_to_a_assumes_order test_ordered test_distinct_is_left_alone].to_h do |t|
+        r = Runner.run(Runner::Options.new(dir: dir, file: "test/items_test.rb", tests: [t], count: 12,
+                                           condition: Runner::Condition.new(unordered: true))).first
+        [t, T.must(r).fails.positive?]
+      end
+    end
+    want = { "test_find_by_assumes_order" => true, "test_to_a_assumes_order" => true, "test_ordered" => false, "test_distinct_is_left_alone" => false }
+    assert_equal want, got
+  end
+
+  # A probe condition stops at PROBE_RUNS, and its time goes to the others.
+  def test_run_budget_caps_probe_conditions
+    conds = [Runner::Condition.new, Runner::Condition.new(unordered: true)]
+    workers = Runner::Workers.new
+    results, = Runner.run_budget([Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/slow/slow_test.rb", test: "test_a")],
+                                 Runner::Budget.new(total: 2.0, max_runs: 1000, conditions: conds, workers: workers))
+    calm, probe = T.must(results.first).tallies.map { |t| t.passes + t.fails }
+    assert_equal Runner::PROBE_RUNS, probe
+    assert_operator T.must(calm), :>, 2 * Runner::PROBE_RUNS
+  ensure
+    workers&.close
+  end
+
   # A thread left running is reported with where it waits and who started
   # it; one that is still finishing, or that the test waits for, is not.
   def test_run_reports_leaked_threads
@@ -222,6 +266,9 @@ class RunnerTest < Minitest::Test
     assert_equal "alone,tz", Runner::Condition.new(tz: true).to_s
     assert_equal Runner::Condition.new(chaos: true), Runner::Condition.parse("alone,chaos")
     refute_equal Runner::Condition.new(chaos: true), Runner::Condition.new
+    assert_equal Runner::Condition.new(unordered: true), Runner::Condition.parse("alone,unordered")
+    assert_equal [false, true, true], [Runner::Condition.new(chaos: true), Runner::Condition.new(tz: true),
+                                       Runner::Condition.new(unordered: true)].map(&:probe)
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }
   end
 

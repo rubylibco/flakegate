@@ -9,8 +9,9 @@ class DiagnoseTest < Minitest::Test
   ALONE = Runner::Scope::Alone
   FILE = Runner::Scope::WithFile
 
-  def tally(scope, stress, passes, fails, tz = false, chaos = false)
-    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress, tz: tz, chaos: chaos), passes: passes, fails: fails)
+  def tally(scope, stress, passes, fails, tz = false, chaos = false, unordered = false)
+    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress, tz: tz, chaos: chaos, unordered: unordered),
+                      passes: passes, fails: fails)
   end
 
   def result(passes:, fails:, failure:, tallies: [], leaked: 0, leak_runs: 0)
@@ -50,6 +51,9 @@ class DiagnoseTest < Minitest::Test
     ["timeout under chaos", { passes: 50, fails: 6, failure: "worker did not finish within 4ms",
                               tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 10, 6, false, true]] },
      "async wait", "fails more with threads switched"],
+    ["only with unordered results", { passes: 40, fails: 12, failure: "Expected: \"first\"\n  Actual: \"third\"",
+                                      tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 0, 12, false, false, true]] },
+     "unordered results", "fails more with unordered results shuffled (12/12 vs 0/40)"],
     ["too few runs to tell", { passes: 3, fails: 2, failure: "expected 1, got 2", tallies: [[ALONE, false, 1, 0], [FILE, false, 2, 2]] }, "unknown", ""],
     ["leaked thread", { passes: 18, fails: 2, failure: "expected 3, got 4", leaked: 20, leak_runs: 20 },
      "leaked thread", "it leaves threads running after it ends (20 after 20 runs)"],

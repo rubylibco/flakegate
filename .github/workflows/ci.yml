@@ -26,6 +26,26 @@ jobs:
         run: bundle exec srb tc
       - run: bundle exec rake test
 
+  # The unordered condition against real ActiveRecord, in a fixture project
+  # with its own bundle (flakegate's does not include Rails).
+  unordered-sql:
+    name: unordered SQL
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: .ruby-version
+          bundler-cache: true
+      - name: Install the fixture project's bundle
+        working-directory: test/fixtures/ar
+        run: |
+          bundle config set --local path vendor/bundle
+          bundle install --jobs 4
+      - run: bundle exec ruby -Itest test/runner_test.rb -n test_run_unordered_active_record
+        env:
+          FLAKEGATE_AR: "1"
+
   # The drivers run on the project's own Ruby, which can be older than
   # flakegate's: check they still run there.
   drivers-on-old-ruby:

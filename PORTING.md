@@ -119,6 +119,14 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   "thread scheduling" when it fails more there. Go has `-race` for the first
   and none of the others; a Go version could inject `runtime.Gosched()` and
   delays the same way.
+- **Unordered condition (Ruby only).** `Condition#unordered`
+  (`alone,unordered`, `-unordered`) turns on `driver/unordered.rb`, which
+  shuffles `Dir.children`/`entries`/`each_child` and, once ActiveRecord is
+  loaded, orders queries with no ORDER BY at random
+  (`driver/unordered_active_record.rb`, `# typed: false` as it calls
+  ActiveRecord's own methods). `Condition#probe` conditions (tz, unordered)
+  stop at `PROBE_RUNS`. Go randomizes map order itself; a Go version would
+  shuffle `os.ReadDir` and SQL the same way.
 - **Base check.** Go finds a failing test on base by its name; a Ruby target
   is usually a line, which moves, so base looks it up by the framework's name
   (`Result#name`): "Class#test_x" for Minitest, and the full description for
