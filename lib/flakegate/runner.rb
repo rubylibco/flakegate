@@ -48,39 +48,46 @@ module Flakegate
       # Run two copies of the test at once, as parallel CI processes do, so
       # a fixed port, file path or other resource they share collides. Ruby only.
       const :pair, T::Boolean, default: false
+      # Move the clock to the end of a day, a month and a year, one per run
+      # (Runner.travel_moments, driver/clock.rb), so a date bug that shows at
+      # some moments fails now. Ruby only.
+      const :travel, T::Boolean, default: false
 
       sig { returns(String) }
-      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered), ("pair" if pair)].compact.join(",")
+      def to_s
+        [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered), ("pair" if pair),
+         ("travel" if travel)].compact.join(",")
+      end
 
       # probe is whether the condition shows a fault in a few runs if it shows
       # it at all: what it changes is the same every run (the date, an order
       # that does not hold), unlike timing. It gets at most PROBE_RUNS runs.
       sig { returns(T::Boolean) }
-      def probe = tz || unordered
+      def probe = tz || unordered || travel
 
       sig { params(other: T.untyped).returns(T::Boolean) }
       def ==(other)
         return false unless other.is_a?(Condition)
 
         other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos && other.unordered == unordered &&
-          other.pair == pair
+          other.pair == pair && other.travel == travel
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress, tz, chaos, unordered, pair].hash
+      def hash = [scope, stress, tz, chaos, unordered, pair, travel].hash
 
       # parse reads a condition as to_s writes it, e.g. "alone", "file,stress", "alone,tz" or "alone,chaos".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        if scope.nil? || (rest - %w[stress tz chaos unordered pair]).any?
-          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos, ,unordered or ,pair"
+        if scope.nil? || (rest - %w[stress tz chaos unordered pair travel]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos, ,unordered, ,pair or ,travel"
         end
 
         new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"),
-            unordered: rest.include?("unordered"), pair: rest.include?("pair"))
+            unordered: rest.include?("unordered"), pair: rest.include?("pair"), travel: rest.include?("travel"))
       end
     end
 
@@ -123,6 +130,10 @@ module Flakegate
       # Hosts beyond this machine and its private network it connected to,
       # as "host:port". Empty when it connected to none or was not checked.
       prop :network, T::Array[String], default: []
+      # The seed of the first failed run under each condition, by Condition#to_s.
+      prop :fail_seeds, T::Hash[String, Integer], default: {}
+      # A failed run's seed replayed: [seed, failed runs, runs], or nil if not replayed.
+      prop :seed_replay, T.nilable([Integer, Integer, Integer])
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -183,6 +194,8 @@ module Flakegate
         self.state_left = other.state_left if state_left.empty?
         self.suspects = other.suspects if suspects.empty?
         self.network = (network + other.network).uniq
+        self.fail_seeds = other.fail_seeds.merge(fail_seeds)
+        self.seed_replay ||= other.seed_replay
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -214,6 +227,8 @@ module Flakegate
       const :state, T::Boolean, default: false # report shared state the test leaves changed; checked for one test run alone, on its first run in its process
       const :trace, T::Boolean, default: false # trace the project's lines each run executes, to set Result#suspects
       const :network, T::Boolean, default: false # note the hosts beyond this machine the test connects to; checked for one test run alone
+      const :seed, T.nilable(Integer) # the first run's seed; nil picks one
+      const :same_seed, T::Boolean, default: false # run every time with seed itself
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -310,6 +325,9 @@ module Flakegate
     # more runs before one condition stands out.
     DIAGNOSE_RUNS_PER_CONDITION = 100
 
+    # REPLAY_RUNS is how many times a failed run's seed is replayed.
+    REPLAY_RUNS = 3
+
     # TRACE_FAILS is how many failures the traced round of a flaky test aims for.
     TRACE_FAILS = 4
     # MAX_TRACE_RUNS caps the runs in the traced round.
@@ -358,7 +376,9 @@ module Flakegate
         raise Error, "count must be at least 1, got #{opts.count}" if opts.count < 1
 
         cond = opts.condition
-        command = { "op" => "run", "tests" => opts.tests, "count" => opts.count, "seed" => Random.new_seed % 0xFFFF }
+        command = { "op" => "run", "tests" => opts.tests, "count" => opts.count, "seed" => opts.seed || (Random.new_seed % 0xFFFF) }
+        command["same_seed"] = true if opts.same_seed
+        command["travel"] = travel_moments if cond.travel
         # Run with its file or with other tests, a thread left running could be
         # any test's, so leaks are checked only for one test run alone.
         alone = cond.scope == Scope::Alone && opts.tests.size == 1
@@ -386,6 +406,7 @@ module Flakegate
             r.skips += 1
           when "fail"
             r.fails += 1
+            r.fail_seeds[cond.to_s] ||= ev["seed"].to_i if ev["seed"]
             if r.first_failure.nil?
               r.first_failure = failure_lines(Array(ev["output"]).map(&:to_s), MAX_FAILURE_LINES)
               r.repro = repro(opts, r, ev["seed"]&.to_s)
@@ -486,6 +507,22 @@ module Flakegate
           pids.each { |pid| Process.kill("KILL", pid) rescue nil } # rubocop:disable Style/RescueModifier
           pids.each { |pid| Process.wait(pid) rescue nil } # rubocop:disable Style/RescueModifier
         end
+      end
+
+      # travel_moments are where the travel condition moves the clock, in
+      # turn: the last half minute of the day, noon on the last day of the
+      # month, noon on the next 31st that a shorter month follows, and the last
+      # half minute of the year, in the local time zone, as seconds since the epoch.
+      sig { params(now: Time).returns(T::Array[Float]) }
+      def travel_moments(now = Time.now)
+        require "date"
+        today = now.to_date
+        at = ->(d, h, m, s) { Time.new(d.year, d.month, d.day, h, m, s).to_f }
+        month_end = Date.new(today.year, today.month, -1)
+        thirty_first = (0..12).lazy.map { |i| today >> i }.map { |d| Date.new(d.year, d.month, -1) }
+                              .find { |d| d.day == 31 && (d >> 1).day < 31 && d >= today }
+        [at.call(today, 23, 59, 30), at.call(month_end, 12, 0, 0), at.call(T.must(thirty_first), 12, 0, 0),
+         at.call(Date.new(today.year, 12, 31), 23, 59, 30)]
       end
 
       # other_date_zone is a time zone whose date differs from UTC's at time
@@ -690,7 +727,11 @@ module Flakegate
             break
           end
         end
-        return unless b.trace && total.status == "flaky"
+        return unless total.status == "flaky"
+
+        replay(total, t, b, conditions, cancel, gate)
+        return unless b.trace
+
 
         # What is left of the share, but at least a quarter of it: where a
         # flaky test goes wrong is worth more than more runs of the tests after it.
@@ -731,6 +772,34 @@ module Flakegate
         total.add(r)
       rescue Error
         nil # the runs so far stand; tracing only adds detail
+      end
+
+      # replay reruns a failed run's seed REPLAY_RUNS times, under a condition
+      # where the seed decides everything the test does not (the test alone,
+      # without stress, chaos, a second copy or a moving clock), and that
+      # fails in under half its runs, and sets total.seed_replay. A test that
+      # fails every time with that seed and rarely with others fails on random
+      # data. The replayed runs are not added to total: they are not a sample.
+      sig { params(total: Result, t: Target, b: Budget, conditions: T::Array[Condition], cancel: T.nilable(Cancel), gate: Gate).void }
+      def replay(total, t, b, conditions, cancel, gate)
+        cond = conditions.find do |c|
+          next false unless c.scope == Scope::Alone && !c.stress && !c.chaos && !c.pair && !c.travel && total.fail_seeds.key?(c.to_s)
+
+          tally = total.tallies.find { |x| x.condition == c }
+          tally && tally.fails * 2 < tally.passes + tally.fails
+        end
+        return unless cond
+
+        seed = total.fail_seeds.fetch(cond.to_s)
+        r = through(gate, cond) do
+          T.must(run(Options.new(
+            dir: t.dir, file: t.file, tests: [t.test], count: REPLAY_RUNS, condition: cond, ruby: b.ruby, cancel: cancel,
+            workers: b.workers, seed: seed, same_seed: true, timeout: 60.0
+          )).first)
+        end
+        total.seed_replay = [seed, r.fails, r.runs]
+      rescue Error
+        nil # the runs so far stand
       end
 
       # through runs a round under cond through gate: alone under CPU stress, else alongside other lanes.
@@ -836,7 +905,7 @@ module Flakegate
                     ["#{bundle}ruby -Itest #{opts.file}", "--seed #{seed}"]
                   end
                 else
-                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond != Condition.new)]
+                  ["flakegate -test '#{r.location}'", "-count #{opts.count}", *("-condition #{cond}" if cond != Condition.new), *("-seed #{seed}" if seed && opts.same_seed)]
                 end
         parts.unshift("flakegate stress --") if cond.stress && cond.scope == Scope::WithFile
         parts.join(" ")

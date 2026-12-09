@@ -9,8 +9,9 @@ class DiagnoseTest < Minitest::Test
   ALONE = Runner::Scope::Alone
   FILE = Runner::Scope::WithFile
 
-  def tally(scope, stress, passes, fails, tz = false, chaos = false, unordered = false, pair = false)
-    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress, tz: tz, chaos: chaos, unordered: unordered, pair: pair),
+  def tally(scope, stress, passes, fails, tz = false, chaos = false, unordered = false, pair = false, travel = false)
+    Runner::Tally.new(condition: Runner::Condition.new(scope: scope, stress: stress, tz: tz, chaos: chaos, unordered: unordered, pair: pair,
+                                                       travel: travel),
                       passes: passes, fails: fails)
   end
 
@@ -57,6 +58,9 @@ class DiagnoseTest < Minitest::Test
     ["only as two copies", { passes: 40, fails: 5, failure: "someone else wrote the file",
                              tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 15, 5, false, false, false, true]] },
      "shared resource", "fails more when two copies run at once (5/20 vs 0/40)"],
+    ["at the end of a month", { passes: 40, fails: 8, failure: "next month has no day 31",
+                                tallies: [[ALONE, false, 20, 0], [FILE, false, 20, 0], [ALONE, false, 22, 8, false, false, false, false, true]] },
+     "time zone or date", "fails more with the clock at the end of a day, month or year (8/30 vs 0/40)"],
     ["too few runs to tell", { passes: 3, fails: 2, failure: "expected 1, got 2", tallies: [[ALONE, false, 1, 0], [FILE, false, 2, 2]] }, "unknown", ""],
     ["leaked thread", { passes: 18, fails: 2, failure: "expected 3, got 4", leaked: 20, leak_runs: 20 },
      "leaked thread", "it leaves threads running after it ends (20 after 20 runs)"],

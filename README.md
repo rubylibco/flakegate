@@ -34,7 +34,10 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    their time goes to the others. If your tests run in parallel processes
    (parallel_tests, flatware, turbo_tests or Rails' `parallelize`), it also
    runs two copies of each test at once, which brings out fixed ports, file
-   paths and keys they share.
+   paths and keys they share. And alone with the clock moved to the end of
+   a day, a month and a year, where "tomorrow" and "next month" go wrong.
+   When a test fails on some runs, flakegate replays a failed run's seed: a
+   test that fails every time with that seed fails on its random data.
    Tests whose code often makes tests flaky (it sleeps, reads the clock, uses
    randomness, starts threads, drives a browser, uses the network or waits
    with a timeout) get a bigger share of the budget, as do tests your branch
@@ -106,6 +109,8 @@ Common options:
 | `-unordered=false` | Don't run tests with unordered results shuffled |
 | `-pair true` | Also run two copies of each test at once (default `auto`: when your tests run in parallel processes) |
 | `-network=false` | Don't report tests that connect beyond this machine |
+| `-travel=false` | Don't run tests with the clock at the end of a day, month and year |
+| `-count 3 -seed 4242` | Rerun a test with the seed of a run that failed |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |

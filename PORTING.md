@@ -134,6 +134,13 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   driver's `Network` (`network.rb`, hooks in `network_hooks.rb`, untyped)
   notes TCP connections to non-local hosts into `Result#network`. Go would
   run two `go test` processes and wrap `net.Dial` the same way.
+- **Travel condition and seed replay (Ruby only).** `Condition#travel`
+  (`alone,travel`, `-travel`) moves `Time.now`, `Date.today` and
+  `DateTime.now` (`driver/clock.rb`) to each of `Runner.travel_moments` in
+  turn. `Runner.replay` reruns a failed run's seed (`Result#fail_seeds`,
+  `"same_seed"`, `-seed`) and sets `Result#seed_replay`, from which
+  `diagnose` names "randomness". Go tests rarely draw from a seeded global
+  source, but `-test.shuffle`'s seed could be replayed the same way.
 - **Base check.** Go finds a failing test on base by its name; a Ruby target
   is usually a line, which moves, so base looks it up by the framework's name
   (`Result#name`): "Class#test_x" for Minitest, and the full description for

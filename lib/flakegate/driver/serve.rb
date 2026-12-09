@@ -7,6 +7,7 @@ require_relative "trace"
 require_relative "chaos"
 require_relative "unordered"
 require_relative "network"
+require_relative "clock"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -24,6 +25,8 @@ module Flakegate
   #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
   #   {"op":"run",...,"chaos":true}                       with threads switched and delayed at random (see chaos.rb)
   #   {"op":"run",...,"unordered":true}                   with unordered results shuffled (see unordered.rb)
+  #   {"op":"run",...,"travel":[1798761570.0, ...]}       with the clock at each moment in turn, one per run (see clock.rb)
+  #   {"op":"run",...,"same_seed":true}                   every run with seed itself, to see if the seed decides the outcome
   #   {"op":"run",...,"network":true}                     and report the hosts beyond this machine they connect to
   #   {"op":"run",...,"trace":true}                       and report the project's lines some runs execute and others do not
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
@@ -143,8 +146,10 @@ module Flakegate
       Network.start if cmd["network"]
       Unordered.enable(seed) if cmd["unordered"]
       cmd.fetch("count").times do |i|
-        run_seed = (seed + i) % 0xFFFF
+        run_seed = cmd["same_seed"] ? seed : (seed + i) % 0xFFFF
         srand run_seed
+        travel = cmd["travel"]
+        Clock.move(travel[i % travel.size].to_f) if travel && !travel.empty?
         state_before = nil
         if check_state && i.zero?
           t = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -178,6 +183,7 @@ module Flakegate
         @ran[wanted.keys.sort] = true
       end
       Chaos.disable if cmd["chaos"]
+      Clock.disable if cmd["travel"]
       events.emit("event" => "network", "hosts" => Network.stop) if cmd["network"]
       Unordered.disable if cmd["unordered"]
       ENV["TZ"] = tz_was if cmd["tz"]

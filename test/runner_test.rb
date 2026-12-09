@@ -203,6 +203,41 @@ class RunnerTest < Minitest::Test
     assert_empty T.must(local).network
   end
 
+  def test_travel_moments
+    got = Runner.travel_moments(Time.new(2026, 4, 10, 9, 0, 0)).map { |f| Time.at(f).strftime("%F %T") }
+    assert_equal ["2026-04-10 23:59:30", "2026-04-30 12:00:00", "2026-05-31 12:00:00", "2026-12-31 23:59:30"], got
+    # On a 31st that a shorter month follows, that day is the next 31st.
+    assert_equal "2026-03-31 12:00:00", Time.at(T.must(Runner.travel_moments(Time.new(2026, 3, 31, 8))[2])).strftime("%F %T")
+  end
+
+  # With the clock moved to the end of the day, a test that adds a minute to
+  # now fails; one that fixes its date does not.
+  def test_run_travel_condition
+    file = "#{FIXTURES}/clock/clock_test.rb"
+    travel = Runner::Condition.new(travel: true)
+    minute, = Runner.run(run_opts(file: file, tests: ["test_minute_later_is_today"], count: 8, condition: travel))
+    fixed, = Runner.run(run_opts(file: file, tests: ["test_frozen_date"], count: 8, condition: travel))
+    assert_operator T.must(minute).fails, :>=, 2, "the end of the day and of the year come round twice in 8 runs"
+    assert_equal "stable", T.must(fixed).status
+  end
+
+  # A failure that replays with its seed is the seed's doing.
+  def test_run_budget_replays_failing_seed
+    workers = Runner::Workers.new
+    results, = Runner.run_budget([Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/clock/clock_test.rb", test: "test_random_zero")],
+                                 Runner::Budget.new(total: 3.0, max_runs: 200, conditions: [Runner::Condition.new], workers: workers))
+    r = T.must(results.first)
+    assert_equal "flaky", r.status
+    seed, fails, runs = r.seed_replay
+    assert_equal [Runner::REPLAY_RUNS, Runner::REPLAY_RUNS], [fails, runs]
+    assert_equal r.fail_seeds["alone"], seed
+    d = T.must(Diagnose.explain(r))
+    assert_equal "randomness", d.cause
+    assert_match(/-count 3 -seed #{seed}/, d.advice)
+  ensure
+    workers&.close
+  end
+
   def test_parallel_project
     Dir.mktmpdir do |dir|
       refute Runner.parallel_project?(dir)
@@ -304,6 +339,7 @@ class RunnerTest < Minitest::Test
     refute_equal Runner::Condition.new(chaos: true), Runner::Condition.new
     assert_equal Runner::Condition.new(unordered: true), Runner::Condition.parse("alone,unordered")
     assert_equal "alone,pair", Runner::Condition.parse("alone,pair").to_s
+    assert Runner::Condition.parse("alone,travel").probe
     assert_equal [false, true, true], [Runner::Condition.new(chaos: true), Runner::Condition.new(tz: true),
                                        Runner::Condition.new(unordered: true)].map(&:probe)
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }
