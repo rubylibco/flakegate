@@ -31,6 +31,17 @@ module Flakegate
       const :line, Integer # where the test starts
       const :name, String # e.g. "OrderTest#test_total" or "Order#total adds items"
       const :reason, String # "changed", or "uses changed <name>"
+      const :risks, T::Array[String], default: [] # what in its code often makes tests flaky, e.g. "sleeps"; see RISKS
+
+      extend T::Sig
+
+      # weight is how much of the budget the test gets, relative to a test
+      # with no risk: more for each risk, and for a test that changed itself,
+      # since most flaky tests are flaky from the commit that adds them (Lam et
+      # al., "Understanding Reproducibility and Characteristics of Flaky Tests
+      # Through Test Reruns in Java Projects", ISSRE 2020).
+      sig { returns(Float) }
+      def weight = [1.0 + (0.5 * risks.size) + (reason == "changed" ? 0.5 : 0.0), MAX_WEIGHT].min
     end
 
     # ALL_LINES ends the range of an untracked file: every line is new.
@@ -38,6 +49,25 @@ module Flakegate
 
     # LineRange is an inclusive range of line numbers in the new version of a file.
     LineRange = T.type_alias { T::Range[Integer] }
+
+    # RISKS are what in a test's code often makes it flaky, after the causes in
+    # Luo et al., "An Empirical Analysis of Flaky Tests" (FSE 2014), and the
+    # features FlakeFlagger found predict flaky tests (Alshammari et al., ICSE
+    # 2021). Each is matched in the test's own code and the hooks, lets and
+    # helpers in its file it uses.
+    RISKS = T.let({
+      "sleeps" => /\bsleep\b/,
+      "reads the clock" => /\b(Time\.(now|current)|Date\.(today|current)|DateTime\.now)\b/,
+      "uses randomness" => /\b(rand|Random|SecureRandom|Faker)\b|\.(shuffle|sample)\b/,
+      "starts threads" => /\b(Thread\.new|Concurrent::|Ractor\.new)/,
+      "drives a browser" => /\b(visit|click_(on|button|link)|fill_in|have_(content|css|selector|text))\b|js: true/,
+      "uses the network" => /\b(Net::HTTP|HTTParty|Faraday|RestClient|TCPSocket|URI\.open)\b/,
+      "waits with a timeout" => /\b(Timeout\.timeout|wait_for|wait_until)\b/,
+    }.freeze, T::Hash[String, Regexp])
+    # FROZEN_CLOCK marks code that controls the clock, so reading it is no risk.
+    FROZEN_CLOCK = T.let(/\b(travel_to|freeze_time|travel|Timecop)\b/, Regexp)
+    # MAX_WEIGHT caps a test's share of the budget, as a multiple of a test with no risk.
+    MAX_WEIGHT = 3.0
 
     # SKIP_DIRS are directories whose Ruby files are not the project's code or tests.
     SKIP_DIRS = T.let(%w[vendor node_modules tmp log coverage fixtures testdata].freeze, T::Array[String])
@@ -71,13 +101,24 @@ module Flakegate
           File.file?(f) && !Pathname(f).relative_path_from(dir).each_filename.any? { |seg| SKIP_DIRS.include?(seg) }
         end
         g = Graph.build(files)
+        sources = T.let({}, T::Hash[String, T::Array[String]])
 
         g.affected_tests(changed).filter_map do |test, cause|
           rel = Pathname(test.file).relative_path_from(dir).to_s
           next if rel.start_with?("..")
 
           reason = cause.equal?(test) ? "changed" : "uses changed #{cause.name}"
-          Test.new(file: rel, line: test.first_line, name: test.name, reason: reason)
+          Test.new(file: rel, line: test.first_line, name: test.name, reason: reason, risks: risks(test_code(test, sources)))
+        end
+      end
+
+      # risks lists the RISKS found in code.
+      sig { params(code: String).returns(T::Array[String]) }
+      def risks(code)
+        RISKS.filter_map do |name, re|
+          next if name == "reads the clock" && FROZEN_CLOCK.match?(code)
+
+          name if re.match?(code)
         end
       end
 
@@ -111,6 +152,16 @@ module Flakegate
       end
 
       private
+
+      # test_code is the source of test and of the declarations in its file it
+      # uses directly: its hooks, lets and helper methods.
+      sig { params(test: Node, sources: T::Hash[String, T::Array[String]]).returns(String) }
+      def test_code(test, sources)
+        lines = sources[test.file] ||= File.readlines(test.file)
+        [test, *test.uses.select { |n| n.file == test.file && %i[let hook method].include?(n.kind) }].map do |n|
+          T.must(lines[(n.first_line - 1)..(n.last_line - 1)]).join
+        end.join
+      end
 
       sig { params(cancel: T.nilable(Cancel), dir: String, args: String).returns(String) }
       def git(cancel, dir, *args)

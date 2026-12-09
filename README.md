@@ -23,6 +23,11 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    random order, the test alone while every CPU is kept busy, and the test
    alone in a time zone whose date differs from UTC's, because leftover state,
    a busy machine and the hour of the day bring out flaky tests much sooner.
+   Tests whose code often makes tests flaky (it sleeps, reads the clock, uses
+   randomness, starts threads, drives a browser, uses the network or waits
+   with a timeout) get a bigger share of the budget, as do tests your branch
+   changes or adds. A flaky test keeps running until a cause stands out,
+   rather than stopping at its first few failures.
 3. **Checks the base branch.** Each test that failed is rerun on the commit
    your branch started from, under the same conditions. A test that fails
    about as often there is reported, but doesn't fail your branch: it was

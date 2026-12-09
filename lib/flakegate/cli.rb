@@ -95,9 +95,10 @@ module Flakegate
           end
           stdout.puts "#{Format.plural(found.size, "test")} affected since #{base}:"
           rows = found.map do |t|
-            targets << Runner::Target.new(file: t.file, test: t.line.to_s)
-            md.reasons[Runner.location(t.file, t.line.to_s)] = t.reason
-            ["  #{Runner.location(t.file, t.line.to_s)}", t.name, t.reason]
+            targets << Runner::Target.new(file: t.file, test: t.line.to_s, weight: t.weight)
+            why = t.risks.empty? ? t.reason : "#{t.reason}; more runs: #{t.risks.join(", ")}"
+            md.reasons[Runner.location(t.file, t.line.to_s)] = why
+            ["  #{Runner.location(t.file, t.line.to_s)}", t.name, why]
           end
           stdout.print table(rows)
           stdout.puts

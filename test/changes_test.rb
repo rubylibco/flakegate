@@ -294,6 +294,52 @@ class ChangesTest < Minitest::Test
     assert_equal want, got, got.map(&:inspect).join("\n")
   end
 
+  def test_risks
+    assert_equal ["sleeps", "starts threads"], Changes.risks("Thread.new { work }\nsleep 0.1")
+    assert_equal ["reads the clock"], Changes.risks("expect(Date.today).to eq(day)")
+    assert_empty Changes.risks("travel_to(day) { expect(Date.today).to eq(day) }") # the clock is controlled
+    assert_equal ["uses randomness", "drives a browser"], Changes.risks("visit root_path\nitems.shuffle")
+    assert_empty Changes.risks("expect(cart.total).to eq(3) # sleepy") # words, not calls
+  end
+
+  # A test's risks come from its own code and the hooks, lets and helpers it
+  # uses, not from other tests in the file; each adds to its weight, as does
+  # the test itself changing.
+  def test_find_risks
+    got = find_changes({
+                         "lib/clock.rb" => "class Clock\n  def tick = 1 # CHANGE\nend\n",
+                         "spec/clock_spec.rb" => <<~RUBY,
+                           RSpec.describe "Clock" do
+                             let(:started) { Time.now }
+
+                             it "ticks" do
+                               expect(Clock.new.tick).to eq(1)
+                             end
+
+                             it "ticks after a while" do
+                               sleep 0.01
+                               expect(Clock.new.tick).to be > started.to_i - started.to_i
+                             end
+                           end
+                         RUBY
+                         "test/clock_test.rb" => <<~RUBY,
+                           class ClockTest < Minitest::Test
+                             def test_tick
+                               assert_equal 1, Clock.new.tick # CHANGE
+                               rand
+                             end
+                           end
+                         RUBY
+                       }, risks: true)
+    want = [
+      ["Clock ticks", [], 1.0],
+      ["Clock ticks after a while", ["sleeps", "reads the clock"], 2.0],
+      ["ClockTest#test_tick", ["uses randomness"], 2.0],
+    ]
+    assert_equal want, got
+    assert_equal Changes::MAX_WEIGHT, Changes::Test.new(file: "a", line: 1, name: "a", reason: "changed", risks: Changes::RISKS.keys).weight
+  end
+
   def test_find_unknown_base
     err = assert_raises(Changes::Error) { Changes.find(ROOT, "no-such-ref-#{rand(1 << 30)}") }
     assert_match "merge-base", err.message
@@ -304,7 +350,7 @@ class ChangesTest < Minitest::Test
   # find_changes commits files on main, then on a branch edits every line
   # marked CHANGE (half committed, half not) and adds the untracked files,
   # and returns what Changes.find picks as [file, name, reason].
-  def find_changes(files, untracked: {})
+  def find_changes(files, untracked: {}, risks: false)
     Dir.mktmpdir do |repo|
       env = {
         "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_SYSTEM" => File::NULL,
@@ -332,7 +378,7 @@ class ChangesTest < Minitest::Test
       end
       untracked.each { |path, content| write.call(path, content) }
 
-      with_env(env) { Changes.find(repo, "main") }.map { |t| [t.file, t.name, t.reason] }
+      with_env(env) { Changes.find(repo, "main") }.map { |t| risks ? [t.name, t.risks, t.weight] : [t.file, t.name, t.reason] }
     end
   end
 

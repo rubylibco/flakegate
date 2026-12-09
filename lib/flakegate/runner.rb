@@ -199,6 +199,7 @@ module Flakegate
       const :file, String # test file relative to dir
       const :test, String # a line, a name or an RSpec id
       const :dir, String, default: "." # the project's root
+      const :weight, Float, default: 1.0 # its share of the budget relative to other targets; see Changes::Test#weight
     end
 
     # Budget says how to spend time across targets.
@@ -217,6 +218,10 @@ module Flakegate
     # MIN_RUNS_PER_CONDITION is how many runs each condition gets before a flaky
     # test stops, so the report can say which conditions it fails under.
     MIN_RUNS_PER_CONDITION = 20
+    # DIAGNOSE_RUNS_PER_CONDITION is how many runs each condition gets before
+    # a flaky test whose cause is still unknown stops: a rare failure needs
+    # more runs before one condition stands out.
+    DIAGNOSE_RUNS_PER_CONDITION = 100
 
     # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
     MAX_LEAK_LINES = 12
@@ -366,9 +371,9 @@ module Flakegate
       end
 
       # run_budget spends about budget.total seconds rerunning the targets, one at
-      # a time. Each gets an equal share of the time left when its turn comes, so
-      # time one test does not use (it is fast, or settled early) goes to the
-      # tests after it. Within its share a test runs in rounds, rotating through
+      # a time. Each gets a share of the time left when its turn comes, in
+      # proportion to its weight among the targets left, so time one test does
+      # not use (it is fast, or settled early) goes to the tests after it. Within its share a test runs in rounds, rotating through
       # the conditions and sized from the time per run measured under each, so
       # fast tests get many runs and slow ones few, up to budget.max_runs each.
       #
@@ -386,7 +391,7 @@ module Flakegate
         deadline = now + budget.total
         results = T.let([], T::Array[Result])
         targets.each_with_index do |t, i|
-          share = (deadline - now) / (targets.size - i)
+          share = (deadline - now) * t.weight / T.must(targets[i..]).sum(&:weight)
           r = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
           begin
             run_for(r, t, share, budget, conditions, cancel)
@@ -479,8 +484,10 @@ module Flakegate
             return # it skips itself here, e.g. needs an env var; rerunning shows nothing
           elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero?
             return
-          elsif total.status == "flaky" && all_at(runs, [MIN_RUNS_PER_CONDITION, cap_per].min)
-            return # flaky, and every condition has had enough runs to compare
+          elsif total.status == "flaky" && all_at(runs, [MIN_RUNS_PER_CONDITION, cap_per].min) && Diagnose.explain(total)&.cause != "unknown"
+            return # flaky, every condition has had enough runs to compare, and the cause stands out
+          elsif total.status == "flaky" && all_at(runs, [DIAGNOSE_RUNS_PER_CONDITION, cap_per].min)
+            return # flaky, and no cause stood out after many runs
           elsif all_at(runs, cap_per)
             return
           end
