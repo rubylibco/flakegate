@@ -45,9 +45,12 @@ module Flakegate
       # Shuffle results whose order nothing promises (SQL with no ORDER BY,
       # Dir.children; see driver/unordered.rb). Ruby only.
       const :unordered, T::Boolean, default: false
+      # Run two copies of the test at once, as parallel CI processes do, so
+      # a fixed port, file path or other resource they share collides. Ruby only.
+      const :pair, T::Boolean, default: false
 
       sig { returns(String) }
-      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered)].compact.join(",")
+      def to_s = [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered), ("pair" if pair)].compact.join(",")
 
       # probe is whether the condition shows a fault in a few runs if it shows
       # it at all: what it changes is the same every run (the date, an order
@@ -59,24 +62,25 @@ module Flakegate
       def ==(other)
         return false unless other.is_a?(Condition)
 
-        other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos && other.unordered == unordered
+        other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos && other.unordered == unordered &&
+          other.pair == pair
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress, tz, chaos, unordered].hash
+      def hash = [scope, stress, tz, chaos, unordered, pair].hash
 
       # parse reads a condition as to_s writes it, e.g. "alone", "file,stress", "alone,tz" or "alone,chaos".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        if scope.nil? || (rest - %w[stress tz chaos unordered]).any?
-          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos or ,unordered"
+        if scope.nil? || (rest - %w[stress tz chaos unordered pair]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos, ,unordered or ,pair"
         end
 
         new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"),
-            unordered: rest.include?("unordered"))
+            unordered: rest.include?("unordered"), pair: rest.include?("pair"))
       end
     end
 
@@ -116,6 +120,9 @@ module Flakegate
       # Where the failing runs went differently from the passing ones, from
       # rerunning a flaky test with line tracing; see Runner.suspects.
       prop :suspects, T::Array[String], default: []
+      # Hosts beyond this machine and its private network it connected to,
+      # as "host:port". Empty when it connected to none or was not checked.
+      prop :network, T::Array[String], default: []
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -175,6 +182,7 @@ module Flakegate
         end
         self.state_left = other.state_left if state_left.empty?
         self.suspects = other.suspects if suspects.empty?
+        self.network = (network + other.network).uniq
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -205,6 +213,7 @@ module Flakegate
       const :leaks, T::Boolean, default: false # report threads the test leaves running; checked for one test run alone, from its second run
       const :state, T::Boolean, default: false # report shared state the test leaves changed; checked for one test run alone, on its first run in its process
       const :trace, T::Boolean, default: false # trace the project's lines each run executes, to set Result#suspects
+      const :network, T::Boolean, default: false # note the hosts beyond this machine the test connects to; checked for one test run alone
     end
 
     # Error is a failure to run tests, as opposed to tests that failed.
@@ -230,6 +239,7 @@ module Flakegate
       const :leaks, T::Boolean, default: false # report threads tests leave running
       const :state, T::Boolean, default: false # report shared state tests leave changed
       const :trace, T::Boolean, default: false # rerun a flaky test with line tracing to find where failing runs differ
+      const :network, T::Boolean, default: false # note the hosts beyond this machine tests connect to
       # How many test files to run at once. Rounds under CPU stress run alone,
       # so stress means the same as with one.
       const :parallel, Integer, default: 1
@@ -354,6 +364,7 @@ module Flakegate
         alone = cond.scope == Scope::Alone && opts.tests.size == 1
         command["leaks"] = true if opts.leaks && alone
         command["state"] = true if opts.state && alone # likewise for state left changed
+        command["network"] = true if opts.network && alone
         command["trace"] = true if opts.trace
         command["tz"] = other_date_zone if cond.tz
         command["chaos"] = true if cond.chaos
@@ -393,6 +404,7 @@ module Flakegate
             r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
           end
           r.state_left = Array(state["changes"]).map(&:to_s) if state
+          r.network = out.events.select { |ev| ev["event"] == "network" }.flat_map { |ev| Array(ev["hosts"]).map(&:to_s) }.uniq
           if (lines = out.events.find { |ev| ev["event"] == "lines" })
             r.suspects = suspects(lines["fails"].to_i, lines["passes"].to_i,
                                   Array(lines["lines"]).map { |path, line, f, p| [path.to_s, line.to_i, f.to_i, p.to_i] })
@@ -487,6 +499,20 @@ module Flakegate
       def cpus
         require "etc"
         Etc.nprocessors
+      end
+
+      # parallel_project? reports whether the project at dir runs its tests in
+      # parallel processes (parallel_tests, flatware, turbo_tests, or Rails'
+      # parallelize), where two copies of a test running at once is normal.
+      sig { params(dir: String).returns(T::Boolean) }
+      def parallel_project?(dir)
+        lock = File.join(dir, "Gemfile.lock")
+        return true if File.exist?(lock) && File.read(lock).match?(/^\s+(parallel_tests|flatware|turbo_tests) /)
+
+        %w[test/test_helper.rb spec/rails_helper.rb spec/spec_helper.rb].any? do |f|
+          path = File.join(dir, f)
+          File.exist?(path) && File.read(path).match?(/^\s*parallelize\(/)
+        end
       end
 
       # ruby_command is how to run Ruby in the project at dir: through Bundler
@@ -639,7 +665,7 @@ module Flakegate
               dir: t.dir, file: t.file, tests: [t.test], count: count,
               condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
               leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
-              state: b.state && total.state_left.empty?,
+              state: b.state && total.state_left.empty?, network: b.network,
               timeout: [2 * share, 60.0].max # a hung test should not run forever
             )), now - round_start]
           end
@@ -754,6 +780,10 @@ module Flakegate
           w = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby, cancel: opts.cancel)
           stop_stress = opts.condition.stress && command["op"] == "run" ? stress(cpus) : nil
           begin
+            if opts.condition.pair && command["op"] == "run"
+              return call_pair(opts, command, w, pool)
+            end
+
             reply = w.call(command, timeout: opts.timeout, cancel: opts.cancel)
           ensure
             stop_stress&.call
@@ -762,6 +792,26 @@ module Flakegate
         ensure
           pool.close unless opts.workers
         end
+      end
+
+      # call_pair sends command to w and, at the same time, to a second copy
+      # of it with another seed, and returns both copies' events as one call's.
+      sig { params(opts: Options, command: T::Hash[String, T.untyped], w: Worker, pool: Workers).returns(Output) }
+      def call_pair(opts, command, w, pool)
+        twin = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby, cancel: opts.cancel, copy: 1)
+        other = command.merge("seed" => (command.fetch("seed") + 7919) % 0xFFFF)
+        thread = Thread.new do
+          Thread.current.report_on_exception = false
+          twin.call(other, timeout: opts.timeout, cancel: opts.cancel)
+        end
+        first = w.call(command, timeout: opts.timeout, cancel: opts.cancel)
+        second = T.let(thread.value, Worker::Reply)
+        ok = first.ok && second.ok
+        # Each copy ends with its own timing, the time its runs took; the
+        # copies ran at the same time, so one copy's is the call's.
+        events = first.events + second.events.reject { |ev| ev["event"] == "timing" }
+        message = ok ? "" : [(w.message(first.events) unless first.ok), (twin.message(second.events) unless second.ok)].compact.join("\n")
+        Output.new(events: events, ok: ok, status: first.ok ? second.status : first.status, message: message)
       end
 
       # why_missing explains why tests were not found, from the driver's notes.

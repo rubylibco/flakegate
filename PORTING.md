@@ -127,6 +127,13 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   ActiveRecord's own methods). `Condition#probe` conditions (tz, unordered)
   stop at `PROBE_RUNS`. Go randomizes map order itself; a Go version would
   shuffle `os.ReadDir` and SQL the same way.
+- **Pair condition and network report (Ruby only).** `Condition#pair`
+  (`alone,pair`, `-pair`, on by default when `Runner.parallel_project?`)
+  runs a second copy of the test's worker (`Workers#get`'s `copy:`) at the
+  same time (`Runner.call_pair`); `diagnose` names "shared resource". The
+  driver's `Network` (`network.rb`, hooks in `network_hooks.rb`, untyped)
+  notes TCP connections to non-local hosts into `Result#network`. Go would
+  run two `go test` processes and wrap `net.Dial` the same way.
 - **Base check.** Go finds a failing test on base by its name; a Ruby target
   is usually a line, which moves, so base looks it up by the framework's name
   (`Result#name`): "Class#test_x" for Minitest, and the full description for

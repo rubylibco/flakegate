@@ -52,8 +52,8 @@ module Flakegate
         return nil if r.fails.zero?
 
         text = Array(r.first_failure).join("\n")
-        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered = compare(r.tallies)
-        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered].compact # what the run conditions show
+        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired = compare(r.tallies)
+        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired].compact # what the run conditions show
         leaked = nil
         if r.leaked.positive?
           leaked = "it leaves threads running after it ends (#{r.leaked} after #{r.leak_runs} runs)"
@@ -84,6 +84,13 @@ module Flakegate
             cause: "time zone or date",
             advice: "the test mixes the local date or time (Date.today, Time.now) with UTC or the app's time zone " \
                     "(Time.zone.today, Date.current), so it fails at some hours of the day; use one zone throughout, or freeze the time",
+            evidence: cond
+          )
+        elsif worse_paired
+          Diagnosis.new(
+            cause: "shared resource",
+            advice: "two copies running at once, as parallel CI processes do, collide on something they share: a fixed port, file path, " \
+                    "Redis key, search index or database rows; give each process its own (port 0, Dir.mktmpdir, TEST_ENV_NUMBER in names)",
             evidence: cond
           )
         elsif worse_unordered
@@ -156,7 +163,8 @@ module Flakegate
       # whole file: Ruby has no GOMAXPROCS, and test order is the commoner cause.
       sig do
         params(tallies: T::Array[Runner::Tally])
-          .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String)])
+          .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String),
+                    T.nilable(String)])
       end
       def compare(tallies)
         alone = Count.new
@@ -166,7 +174,12 @@ module Flakegate
         other_zone = Count.new
         chaos = Count.new
         unordered = Count.new
+        paired = Count.new
         tallies.each do |t|
+          if t.condition.pair
+            paired.add(t)
+            next
+          end
           if t.condition.chaos # likewise
             chaos.add(t)
             next
@@ -202,7 +215,10 @@ module Flakegate
         worse_unordered = if worse(unordered, calm)
                             "fails more with unordered results shuffled (#{unordered.fails}/#{unordered.runs} vs #{calm.fails}/#{calm.runs})"
                           end
-        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered]
+        worse_paired = if worse(paired, calm)
+                         "fails more when two copies run at once (#{paired.fails}/#{paired.runs} vs #{calm.fails}/#{calm.runs})"
+                       end
+        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired]
       end
 
       # binom_cdf is the chance of k or fewer successes in n trials with success chance p.

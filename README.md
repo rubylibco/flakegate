@@ -31,7 +31,10 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    `ORDER BY` (`find_by` and `take` included) and `Dir.children`, whose order
    holds on your machine and not on another. Conditions that show a fault
    in a few runs if at all (the time zone, the shuffle) stop after 30, and
-   their time goes to the others.
+   their time goes to the others. If your tests run in parallel processes
+   (parallel_tests, flatware, turbo_tests or Rails' `parallelize`), it also
+   runs two copies of each test at once, which brings out fixed ports, file
+   paths and keys they share.
    Tests whose code often makes tests flaky (it sleeps, reads the clock, uses
    randomness, starts threads, drives a browser, uses the network or waits
    with a timeout) get a bigger share of the budget, as do tests your branch
@@ -101,6 +104,8 @@ Common options:
 | `-order=false` | Don't look for tests that fail after another test |
 | `-chaos=false` | Don't run tests with threads switched and delayed at random |
 | `-unordered=false` | Don't run tests with unordered results shuffled |
+| `-pair true` | Also run two copies of each test at once (default `auto`: when your tests run in parallel processes) |
+| `-network=false` | Don't report tests that connect beyond this machine |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
@@ -169,6 +174,12 @@ CartTest#test_add_item flaky
     app/models/cart.rb:42-43 runs only when it fails (in 5 of 5 failing runs, 0 of 37 passing)
     app/models/cart.rb:45 runs only when it passes (in 0 of 5 failing runs, 37 of 37 passing)
 ```
+
+flakegate also reports tests that connect to hosts beyond this machine and
+its private network (where CI's database and cache services are): a test
+that talks to a real service fails whenever the service or the network
+does, often along with many other tests. Connections WebMock or VCR answer
+are not reported. Like leaks, this doesn't change the exit code.
 
 flakegate also reports tests that leave shared state changed after they
 end, even when they pass. A test that sets an env var, a global, a class
