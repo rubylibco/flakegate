@@ -269,6 +269,37 @@ class RunnerTest < Minitest::Test
     workers&.close
   end
 
+  # Lanes run test files at once, so a budget fits more runs; a file's
+  # targets stay in one lane, and the results keep the targets' order.
+  def test_run_budget_parallel
+    slow = "#{FIXTURES}/slow/slow_test.rb"
+    targets = [Runner::Target.new(dir: ROOT, file: slow, test: "test_a"), Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable"),
+               Runner::Target.new(dir: ROOT, file: slow, test: "test_b")]
+    runs = [1, 2].map do |lanes|
+      workers = Runner::Workers.new
+      results, stopped = Runner.run_budget(targets, Runner::Budget.new(total: 2.0, max_runs: 2000, workers: workers, parallel: lanes))
+      assert_nil stopped
+      assert_equal targets.map(&:test), results.map(&:test)
+      results.select { |r| r.file == slow }.sum(&:runs)
+    ensure
+      workers&.close
+    end
+    assert_operator T.must(runs[1]), :>, 1.3 * T.must(runs[0]), "runs of the slow file with 1 and 2 lanes: #{runs}"
+  end
+
+  # One holder alone, or many together: a stress round waits for calm ones.
+  def test_gate
+    gate = Runner::Gate.new
+    log = Queue.new
+    calm = Array.new(2) { |i| Thread.new { gate.shared { log << [:calm, i, :in]; sleep 0.05; log << [:calm, i, :out] } } }
+    sleep 0.01
+    alone = Thread.new { gate.alone { log << [:stress, :in]; log << [:stress, :out] } }
+    [*calm, alone].each(&:join)
+    events = Array.new(log.size) { log.pop }
+    stress_in = events.index([:stress, :in])
+    assert_equal 4, events.first(T.must(stress_in)).size, "both calm rounds end before stress starts: #{events}"
+  end
+
   # Workers keep each test process for later rounds: one per test alone, and
   # one for the whole file, which also lists the tests.
   def test_run_budget_reuses_processes

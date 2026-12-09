@@ -158,6 +158,11 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   passing runs that executed each project line, and `Runner.suspects` ranks
   them by Ochiai into `Result#suspects`. Go could do the same with
   `-coverprofile` per run; carry it over, then drop this note.
+- **Parallel lanes (not yet in Go).** `run_budget` runs `Budget#parallel`
+  lanes (`-parallel`, default half the CPUs), each taking one file's targets
+  at a time since they share its worker; `Gate` runs stress rounds with no
+  other lane. `Workers` is locked for this. Go's `go test -cpu` rounds would
+  need the same gate.
 - **Drivers run on the project's Ruby,** which may be older than flakegate's
   3.3, so they keep to Ruby 2.6 syntax and methods; CI checks them on 2.7.
 - **Test names.** A test is `FILE:LINE`, `FILE:name` or an RSpec id, since Ruby

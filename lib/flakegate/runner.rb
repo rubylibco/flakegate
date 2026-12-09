@@ -217,6 +217,61 @@ module Flakegate
       const :leaks, T::Boolean, default: false # report threads tests leave running
       const :state, T::Boolean, default: false # report shared state tests leave changed
       const :trace, T::Boolean, default: false # rerun a flaky test with line tracing to find where failing runs differ
+      # How many test files to run at once. Rounds under CPU stress run alone,
+      # so stress means the same as with one.
+      const :parallel, Integer, default: 1
+    end
+
+    # Gate lets many holders in together, or one alone: run_budget's lanes
+    # run calm rounds together, and a round under CPU stress alone, which
+    # waits for the calm ones to finish and holds new ones back.
+    class Gate
+      extend T::Sig
+
+      sig { void }
+      def initialize
+        @lock = T.let(Mutex.new, Mutex)
+        @changed = T.let(ConditionVariable.new, ConditionVariable)
+        @shared = T.let(0, Integer)
+        @alone = T.let(false, T::Boolean)
+        @waiting = T.let(0, Integer) # holders waiting to be alone; new shared holders wait behind them
+      end
+
+      # shared runs the block alongside other shared holders.
+      sig { type_parameters(:R).params(blk: T.proc.returns(T.type_parameter(:R))).returns(T.type_parameter(:R)) }
+      def shared(&blk)
+        @lock.synchronize do
+          @changed.wait(@lock) while @alone || @waiting.positive?
+          @shared += 1
+        end
+        begin
+          yield
+        ensure
+          @lock.synchronize do
+            @shared -= 1
+            @changed.broadcast
+          end
+        end
+      end
+
+      # alone runs the block with no other holder.
+      sig { type_parameters(:R).params(blk: T.proc.returns(T.type_parameter(:R))).returns(T.type_parameter(:R)) }
+      def alone(&blk)
+        @lock.synchronize do
+          @waiting += 1
+          @changed.wait(@lock) while @alone || @shared.positive?
+          @waiting -= 1
+          @alone = true
+        end
+        begin
+          yield
+        ensure
+          @lock.synchronize do
+            @alone = false
+            @changed.broadcast
+          end
+        end
+      end
     end
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
@@ -423,10 +478,13 @@ module Flakegate
         File.exist?(File.join(dir, "Gemfile")) ? %w[bundle exec ruby] : [RbConfig.ruby]
       end
 
-      # run_budget spends about budget.total seconds rerunning the targets, one at
-      # a time. Each gets a share of the time left when its turn comes, in
-      # proportion to its weight among the targets left, so time one test does
-      # not use (it is fast, or settled early) goes to the tests after it. Within its share a test runs in rounds, rotating through
+      # run_budget spends about budget.total seconds rerunning the targets, in
+      # budget.parallel lanes, each taking one test file's targets at a time.
+      # Each target gets a share of the time left when its turn comes, in
+      # proportion to its weight among the targets left (times the lanes that
+      # share that time), so time one test does not use (it is fast, or
+      # settled early) goes to the tests after it. Rounds under CPU stress run
+      # with no other lane running. Within its share a test runs in rounds, rotating through
       # the conditions and sized from the time per run measured under each, so
       # fast tests get many runs and slow ones few, up to budget.max_runs each.
       #
@@ -442,23 +500,58 @@ module Flakegate
         conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
         names = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers)
         deadline = now + budget.total
-        results = T.let([], T::Array[Result])
-        targets.each_with_index do |t, i|
-          share = (deadline - now) * t.weight / T.must(targets[i..]).sum(&:weight)
-          r = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
-          begin
-            run_for(r, t, share, budget, conditions, cancel)
-          rescue Cancelled => e
-            results << r if r.runs.positive? || r.skips.positive?
-            return [results, e.message]
-          rescue Error => e
-            r.err = e.message
-          ensure
-            budget.workers&.release(t.dir, t.file, [t.test])
+        lanes = [budget.parallel, 1].max
+        gate = Gate.new
+        lock = Mutex.new
+        results = T.let(Array.new(targets.size), T::Array[T.nilable(Result)])
+        # A file's targets run in one lane, in order: they share its worker.
+        queue = targets.each_with_index.group_by { |t, _| [t.dir, t.file] }.values
+        weight_left = targets.sum(&:weight)
+        targets_left = targets.size
+        stopped = T.let(nil, T.nilable(String))
+        work = lambda do
+          loop do
+            group = lock.synchronize { stopped ? nil : queue.shift }
+            break unless group
+
+            group.each do |t, i|
+              # Its weight's part of the time left, times the lanes that share it.
+              share = lock.synchronize do
+                part = (deadline - now) * t.weight / weight_left * [lanes, targets_left].min
+                weight_left -= t.weight
+                targets_left -= 1
+                [part, deadline - now].min
+              end
+              r = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
+              begin
+                run_for(r, t, share, budget, conditions, cancel, gate)
+              rescue Cancelled => e
+                lock.synchronize do
+                  stopped ||= e.message
+                  results[i] = r if r.runs.positive? || r.skips.positive?
+                end
+                break
+              rescue Error => e
+                r.err = e.message
+              ensure
+                budget.workers&.release(t.dir, t.file, [t.test])
+              end
+              results[i] = r
+            end
           end
-          results << r
         end
-        [results, nil]
+        n = [lanes, queue.size].min
+        if n <= 1
+          work.call
+        else
+          Array.new(n) do
+            Thread.new do
+              Thread.current.report_on_exception = false
+              work.call
+            end
+          end.each(&:join)
+        end
+        [results.compact, stopped]
       end
 
       # now is a monotonic clock in seconds.
@@ -486,8 +579,10 @@ module Flakegate
       end
 
       # run_for runs one target within share seconds, adding its runs to total.
-      sig { params(total: Result, t: Target, share: Float, b: Budget, conditions: T::Array[Condition], cancel: T.nilable(Cancel)).void }
-      def run_for(total, t, share, b, conditions, cancel)
+      sig do
+        params(total: Result, t: Target, share: Float, b: Budget, conditions: T::Array[Condition], cancel: T.nilable(Cancel), gate: Gate).void
+      end
+      def run_for(total, t, share, b, conditions, cancel, gate = Gate.new)
         n = conditions.size
         cap_per = [b.max_runs / n, 1].max # runs allowed per condition, so the total stays within max_runs
         per_run = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds per run under each condition; 0 = not yet
@@ -515,18 +610,20 @@ module Flakegate
             next
           end
 
-          round_start = now
-          rs = run(Options.new(
+          cond = T.must(conditions[ci])
+          rs, took = through(gate, cond) do
+            round_start = now
+            [run(Options.new(
             dir: t.dir, file: t.file, tests: [t.test], count: count,
-            condition: T.must(conditions[ci]), ruby: b.ruby, cancel: cancel, workers: b.workers,
+            condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
             leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
             state: b.state && total.state_left.empty?,
             timeout: [2 * share, 60.0].max # a hung test should not run forever
-          ))
+          )), now - round_start]
+          end
           # On cancel run raises Cancelled, dropping this round: the test killed
           # mid-run may show as a failure it never had.
           r = T.must(rs[0])
-          took = now - round_start
           inside = r.seconds.positive? ? [r.seconds, took].min : took
           per_run[ci] = [inside / count, 1e-6].max
           overhead[ci] = took - inside
@@ -549,7 +646,7 @@ module Flakegate
 
         # What is left of the share, but at least a quarter of it: where a
         # flaky test goes wrong is worth more than more runs of the tests after it.
-        localize(total, t, [share - (now - start), share / 4].max, b, conditions, per_run, cancel)
+        localize(total, t, [share - (now - start), share / 4].max, b, conditions, per_run, cancel, gate)
       end
 
       sig { params(runs: T::Array[Integer], n: Integer).returns(T::Boolean) }
@@ -561,9 +658,9 @@ module Flakegate
       # seconds a run took under each condition, untraced.
       sig do
         params(total: Result, t: Target, seconds: Float, b: Budget, conditions: T::Array[Condition], per_run: T::Array[Float],
-               cancel: T.nilable(Cancel)).void
+               cancel: T.nilable(Cancel), gate: Gate).void
       end
-      def localize(total, t, seconds, b, conditions, per_run, cancel)
+      def localize(total, t, seconds, b, conditions, per_run, cancel, gate = Gate.new)
         ci = conditions.each_index.max_by do |i|
           tally = total.tallies.find { |x| x.condition == conditions[i] }
           tally ? tally.fails.to_f / [tally.passes + tally.fails, 1].max : 0.0
@@ -576,14 +673,22 @@ module Flakegate
         count = [count, affordable, MAX_TRACE_RUNS].min # past max_runs: these runs are for the diagnosis
         return if count < 4
 
-        r = T.must(run(Options.new(
-          dir: t.dir, file: t.file, tests: [t.test], count: count, condition: cond, ruby: b.ruby, cancel: cancel,
-          workers: b.workers, trace: true, timeout: [2 * seconds, 60.0].max
-        )).first)
+        r = through(gate, cond) do
+          T.must(run(Options.new(
+            dir: t.dir, file: t.file, tests: [t.test], count: count, condition: cond, ruby: b.ruby, cancel: cancel,
+            workers: b.workers, trace: true, timeout: [2 * seconds, 60.0].max
+          )).first)
+        end
         total.add(r)
       rescue Error
         nil # the runs so far stand; tracing only adds detail
       end
+
+      # through runs a round under cond through gate: alone under CPU stress, else alongside other lanes.
+      sig do
+        type_parameters(:R).params(gate: Gate, cond: Condition, blk: T.proc.returns(T.type_parameter(:R))).returns(T.type_parameter(:R))
+      end
+      def through(gate, cond, &blk) = cond.stress ? gate.alone(&blk) : gate.shared(&blk)
 
       # ochiai scores a line that ran in hit of the runs of one kind (total of
       # them) and in other runs of the other kind.
