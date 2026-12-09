@@ -112,6 +112,13 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   tests that mix `Date.today` with `Time.zone.today` fail only at some hours
   of the day, so reruns in one sitting miss them. Go has no counterpart: its
   `time` package flakes of this kind are rarer, and none was ported from it.
+- **Chaos condition (Ruby only).** `Condition#chaos` (`alone,chaos`,
+  `-chaos`) turns on `driver/chaos.rb`: a TracePoint that calls
+  `Thread.pass` at random project lines, a delay before new threads' blocks
+  (in `ThreadOrigin`), and longer sleeps (`Object#sleep`). `diagnose` names
+  "thread scheduling" when it fails more there. Go has `-race` for the first
+  and none of the others; a Go version could inject `runtime.Gosched()` and
+  delays the same way.
 - **Base check.** Go finds a failing test on base by its name; a Ruby target
   is usually a line, which moves, so base looks it up by the framework's name
   (`Result#name`): "Class#test_x" for Minitest, and the full description for

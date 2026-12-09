@@ -4,6 +4,7 @@
 require "json"
 require_relative "state"
 require_relative "trace"
+require_relative "chaos"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -19,6 +20,7 @@ module Flakegate
   #   {"op":"run","tests":["12"],"count":20,"seed":4242}  run them count times
   #   {"op":"run",...,"leaks":true}                       and report threads they leave running
   #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
+  #   {"op":"run",...,"chaos":true}                       with threads switched and delayed at random (see chaos.rb)
   #   {"op":"run",...,"trace":true}                       and report the project's lines some runs execute and others do not
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
@@ -132,6 +134,7 @@ module Flakegate
       leak_runs = 0
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
+      Chaos.enable(seed) if cmd["chaos"]
       cmd.fetch("count").times do |i|
         run_seed = (seed + i) % 0xFFFF
         srand run_seed
@@ -167,6 +170,7 @@ module Flakegate
         end
         @ran[wanted.keys.sort] = true
       end
+      Chaos.disable if cmd["chaos"]
       ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - state_seconds, 0.0].max)
@@ -224,6 +228,13 @@ module Flakegate
     # be traced to the test that started it.
     ThreadOrigin = Module.new do
       define_method(:initialize) do |*args, &block|
+        if Chaos.on? && block
+          inner = block
+          block = proc do |*a|
+            Chaos.start_delay
+            inner.call(*a)
+          end
+        end
         super(*args, &block)
         # Without Thread.new itself, flakegate's own frames and the gems', which leaves the test's.
         origin = Array(Kernel.caller(2)).reject do |l|

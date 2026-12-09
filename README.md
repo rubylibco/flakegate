@@ -23,6 +23,10 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    random order, the test alone while every CPU is kept busy, and the test
    alone in a time zone whose date differs from UTC's, because leftover state,
    a busy machine and the hour of the day bring out flaky tests much sooner.
+   It also runs the test alone under chaos: threads switch at random lines of
+   your code, new threads start late and sleeps last longer, which makes
+   races and fixed waits, the two commonest kinds of flaky test, fail in a
+   few runs instead of once in thousands.
    Tests whose code often makes tests flaky (it sleeps, reads the clock, uses
    randomness, starts threads, drives a browser, uses the network or waits
    with a timeout) get a bigger share of the budget, as do tests your branch
@@ -90,6 +94,7 @@ Common options:
 | `-trace=false` | Don't rerun flaky tests with line tracing |
 | `-parallel 4` | How many test files to run at once (default: half the CPUs) |
 | `-order=false` | Don't look for tests that fail after another test |
+| `-chaos=false` | Don't run tests with threads switched and delayed at random |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
