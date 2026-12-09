@@ -141,6 +141,12 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   `"same_seed"`, `-seed`) and sets `Result#seed_replay`, from which
   `diagnose` names "randomness". Go tests rarely draw from a seeded global
   source, but `-test.shuffle`'s seed could be replayed the same way.
+- **Files left open and failure clusters (Ruby only).** The leak check
+  also compares open IOs (`Driver.open_ios`, after `GC.start`) and sets
+  `Result#files_left` when about one or more per run stay open.
+  `Format.clusters` groups failed tests by `Format.signature` (their error
+  without numbers, locations and quoted values) into "Tests that fail
+  together" (Parry et al., EASE 2025). Both would carry over to Go as they are.
 - **Base check.** Go finds a failing test on base by its name; a Ruby target
   is usually a line, which moves, so base looks it up by the framework's name
   (`Result#name`): "Class#test_x" for Minitest, and the full description for

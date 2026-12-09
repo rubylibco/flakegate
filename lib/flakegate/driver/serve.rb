@@ -40,7 +40,7 @@ module Flakegate
   #   {"event":"fail","test":"12","seed":4242,"output":["spec/order_spec.rb:14: expected 3, got 2"]}
   #   {"event":"skip","test":"12"}
   #   {"event":"timing","seconds":1.25}
-  #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
+  #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...],"files":4,"file":"tmp/report.csv"}
   #   {"event":"state","changes":["ENV[\"API_URL\"] was set", "Cart.@@tax changed from 0.2 to 0.25"]}
   #   {"event":"network","hosts":["api.example.com:443"]}
   #   {"event":"lines","fails":3,"passes":27,"lines":[["app/models/cart.rb",42,3,0], ...]}  (path, line, failing and passing runs that ran it)
@@ -132,7 +132,11 @@ module Flakegate
       tz_was = ENV["TZ"]
       ENV["TZ"] = cmd["tz"] if cmd["tz"] # Ruby resets its time zone when TZ changes
       before = [] # threads running when counting starts
-      before.concat(Thread.list) if cmd["leaks"] && @ran[wanted.keys.sort]
+      before_io = nil # likewise, open files and sockets
+      if cmd["leaks"] && @ran[wanted.keys.sort]
+        before.concat(Thread.list)
+        before_io = open_ios
+      end
       # State is compared around the tests' first run in this process: a test
       # that sets state and never restores it sets it the same way every run,
       # so later runs would show no change.
@@ -179,6 +183,7 @@ module Flakegate
           leak_runs += 1
         elsif cmd["leaks"]
           before.concat(Thread.list)
+          before_io = open_ios
         end
         @ran[wanted.keys.sort] = true
       end
@@ -189,7 +194,7 @@ module Flakegate
       ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.
       events.emit("event" => "timing", "seconds" => [Process.clock_gettime(Process::CLOCK_MONOTONIC) - started - state_seconds, 0.0].max)
-      report_leaks(events, before, leak_runs) if leak_runs.positive?
+      report_leaks(events, before, before_io || {}, leak_runs) if leak_runs.positive?
       events.emit(tracer.event) if tracer
     end
     @ran = {} # tests (by keys) run in this process: threads they start first time may be a library's
@@ -204,10 +209,18 @@ module Flakegate
       "AR Pool Reaper", # ActiveRecord's connection pool reaper
     ].freeze
 
+    # open_ios are the files and sockets open now, by object id, after a
+    # garbage collection closes those nothing holds any more.
+    def self.open_ios
+      GC.start
+      ObjectSpace.each_object(IO).reject { |io| io.closed? rescue true }.to_h { |io| [io.object_id, io] } # rubocop:disable Style/RescueModifier
+    end
+
     # report_leaks reports the threads started since before that are still
-    # running, after giving those that are finishing about a second. runs is
-    # how many runs started them.
-    def self.report_leaks(events, before, runs)
+    # running, after giving those that are finishing about a second, and the
+    # files and sockets opened since before_io that are still open. runs is
+    # how many runs could have left them.
+    def self.report_leaks(events, before, before_io, runs)
       running = lambda do
         (Thread.list - before).select { |t| t.alive? && !t.name.to_s.start_with?(*IGNORED_THREADS) }
       end
@@ -218,7 +231,18 @@ module Flakegate
         wait *= 2
         leaked = running.call
       end
-      events.emit("event" => "leaks", "count" => leaked.size, "runs" => runs, "stack" => leaked.first ? thread_stack(leaked.first) : [])
+      ios = open_ios.reject { |id, _| before_io.key?(id) }.values
+      first_io = ios.first
+      events.emit("event" => "leaks", "count" => leaked.size, "runs" => runs, "stack" => leaked.first ? thread_stack(leaked.first) : [],
+                  "files" => ios.size, "file" => first_io ? io_name(first_io) : nil)
+    end
+
+    # io_name says what an IO is: a file's path relative to the project, or its class.
+    def self.io_name(io)
+      path = io.respond_to?(:path) ? (io.path rescue nil) : nil # rubocop:disable Style/RescueModifier
+      return io.class.name.to_s unless path.is_a?(String)
+
+      path.delete_prefix("#{Dir.pwd}/")
     end
 
     # thread_stack describes a thread: where it is now and where it was started.
@@ -236,8 +260,12 @@ module Flakegate
       lines
     end
 
-    # THREAD_ORIGINS holds where each thread was started.
-    THREAD_ORIGINS = ObjectSpace::WeakMap.new
+    # THREAD_ORIGINS holds where each thread was started. Not an
+    # ObjectSpace::WeakMap: it holds its values weakly too, so a garbage
+    # collection could drop a running thread's origin. Ended threads are
+    # pruned as new ones start.
+    THREAD_ORIGINS = {}.compare_by_identity
+    THREAD_ORIGINS_LOCK = Mutex.new
 
     # ThreadOrigin notes where each thread is started, so a leaked thread can
     # be traced to the test that started it.
@@ -255,7 +283,10 @@ module Flakegate
         origin = Array(Kernel.caller(2)).reject do |l|
           l.include?("/flakegate/driver/") || l.include?("/gems/") || l.include?("/lib/ruby/") || l.start_with?("<internal:")
         end
-        THREAD_ORIGINS[self] = origin
+        THREAD_ORIGINS_LOCK.synchronize do
+          THREAD_ORIGINS.delete_if { |t, _| !t.alive? } if THREAD_ORIGINS.size > 256
+          THREAD_ORIGINS[self] = origin
+        end
       end
     end
     Thread.prepend(ThreadOrigin)

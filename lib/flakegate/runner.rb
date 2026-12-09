@@ -121,6 +121,11 @@ module Flakegate
       prop :leaked, Integer, default: 0
       prop :leak_runs, Integer, default: 0 # runs that could leak in that call (not the first in its process): leaked close to it means every run leaks
       prop :leak, T::Array[String], default: [] # where the first thread left running in that call is, and who started it
+      # Files and sockets the test left open, from the call that left the
+      # most; reported when about one or more per run, and the first one's path.
+      prop :files_left, Integer, default: 0
+      prop :files_runs, Integer, default: 0
+      prop :file_left, String, default: ""
       # Shared state its first run in a process left changed, e.g. "ENV[\"API_URL\"] was set".
       # Empty when it left none or was not checked.
       prop :state_left, T::Array[String], default: []
@@ -192,6 +197,11 @@ module Flakegate
           self.leak = other.leak
         end
         self.state_left = other.state_left if state_left.empty?
+        if other.files_left > files_left
+          self.files_left = other.files_left
+          self.files_runs = other.files_runs
+          self.file_left = other.file_left
+        end
         self.suspects = other.suspects if suspects.empty?
         self.network = (network + other.network).uniq
         self.fail_seeds = other.fail_seeds.merge(fail_seeds)
@@ -423,6 +433,12 @@ module Flakegate
             r.leaked = leaks["count"].to_i
             r.leak_runs = leaks["runs"].to_i # threads are counted from the test's second run in its process
             r.leak = Array(leaks["stack"]).map(&:to_s).first(MAX_LEAK_LINES)
+          end
+          # One open file a call could be a cache's; one or more per run is a leak.
+          if leaks && leaks["files"].to_i.positive? && leaks["files"].to_i >= leaks["runs"].to_i
+            r.files_left = leaks["files"].to_i
+            r.files_runs = leaks["runs"].to_i
+            r.file_left = leaks["file"].to_s
           end
           r.state_left = Array(state["changes"]).map(&:to_s) if state
           r.network = out.events.select { |ev| ev["event"] == "network" }.flat_map { |ev| Array(ev["hosts"]).map(&:to_s) }.uniq
@@ -701,7 +717,7 @@ module Flakegate
             [run(Options.new(
               dir: t.dir, file: t.file, tests: [t.test], count: count,
               condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
-              leaks: b.leaks && total.leaked.zero?, # once seen, waiting for its threads every round only costs runs
+              leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
               state: b.state && total.state_left.empty?, network: b.network,
               timeout: [2 * share, 60.0].max # a hung test should not run forever
             )), now - round_start]
@@ -775,15 +791,17 @@ module Flakegate
       end
 
       # replay reruns a failed run's seed REPLAY_RUNS times, under a condition
-      # where the seed decides everything the test does not (the test alone,
-      # without stress, chaos, a second copy or a moving clock), and that
+      # that runs the test alone (with its file, the seed also sets the order,
+      # so a test order failure would replay too) and as one copy (a second
+      # copy gets another seed), and that
       # fails in under half its runs, and sets total.seed_replay. A test that
       # fails every time with that seed and rarely with others fails on random
       # data. The replayed runs are not added to total: they are not a sample.
       sig { params(total: Result, t: Target, b: Budget, conditions: T::Array[Condition], cancel: T.nilable(Cancel), gate: Gate).void }
       def replay(total, t, b, conditions, cancel, gate)
+        # A timing or scheduling failure seldom fails every replay; the seed's does.
         cond = conditions.find do |c|
-          next false unless c.scope == Scope::Alone && !c.stress && !c.chaos && !c.pair && !c.travel && total.fail_seeds.key?(c.to_s)
+          next false unless c.scope == Scope::Alone && !c.pair && total.fail_seeds.key?(c.to_s)
 
           tally = total.tallies.find { |x| x.condition == c }
           tally && tally.fails * 2 < tally.passes + tally.fails

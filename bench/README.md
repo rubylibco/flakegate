@@ -44,4 +44,22 @@ The unordered condition caught the unordered results case, with the right
 cause. Its first version also flagged a stable control: its `Dir.children`
 override dropped `encoding:`, which broke `Dir.mktmpdir`'s cleanup.
 
+With every condition of this stack (chaos, unordered, pair where the
+case's project runs tests in parallel, travel, seed replay, network and
+open files), `-budget 8s`, same laptop:
+
+| | Before | After |
+| --- | --- | --- |
+| Flaky tests caught | 5/13 (38%) | 13/13 (100%) |
+| Right cause | 2/5 | 12/13 |
+| Polluters and leaks reported | 3/4 | 5/5 |
+| False positives | 0/7 | 0/7 (stable controls also run as two copies) |
+
+The cause it misses: `test_today_is_utc` fails every run while the local date
+differs from UTC's (evenings west of UTC), so no condition stands out.
+
+100% here is of this corpus, not of flaky tests at large: each case has one
+known cause, and real tests can be rarer or need conditions no case has yet.
+Add cases from real flaky tests, especially ones flakegate misses.
+
 Add a row here when a change moves these numbers.

@@ -179,6 +179,11 @@ module Flakegate
         end
         stdout.print table(rows)
         results.each { |r| print_details(stdout, r, md.on_base[r.location]) if Format.needs_details(r) }
+        Format.clusters(results).each do |sig, rs|
+          stdout.puts "\n#{rs.size} tests fail with the same error: #{sig}"
+          rs.each { |r| stdout.puts "  #{r.location}  #{r.display_name}" }
+          stdout.puts "  what to check: #{Format::CLUSTER_ADVICE}"
+        end
         code = 1 if md.order.any? && code.zero?
         md.order.each { |d| print_order_dep(stdout, d) }
         md.results = results
@@ -331,6 +336,10 @@ module Flakegate
           w.puts "  to fix the leak: #{Format::LEAK_ADVICE}"
           w.puts "  first thread left running:"
           r.leak.each { |l| w.puts "    #{l.strip}" }
+        end
+        if r.files_left.positive?
+          w.puts "  leaves files open: #{Format.files_summary(r)}"
+          w.puts "  to fix it: #{Format::FILES_ADVICE}"
         end
         if r.network.any?
           w.puts "  talks to the network: #{r.network.join(", ")}"

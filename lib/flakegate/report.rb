@@ -43,6 +43,8 @@ module Flakegate
       elsif leaking > 1
         notes << "#{leaking} leave threads running"
       end
+      opening = results.count { |r| r.files_left.positive? }
+      notes << "#{opening} #{opening == 1 ? "leaves" : "leave"} files open" if opening.positive?
       talking = results.count { |r| r.network.any? }
       notes << "#{talking} #{talking == 1 ? "talks" : "talk"} to the network" if talking.positive?
       changing = results.count { |r| r.state_left.any? }
@@ -126,6 +128,9 @@ module Flakegate
           r.leak.each { |l| b << "#{l.rstrip}\n" }
           b << "```\n\n"
         end
+        if r.files_left.positive?
+          b << "**Leaves files open:** #{Format.files_summary(r)}. To fix it, #{Format::FILES_ADVICE}.\n\n"
+        end
         if r.network.any?
           b << "**Talks to the network:** #{r.network.map { |h| "`#{h}`" }.join(", ")}. To fix it, #{Format::NETWORK_ADVICE}.\n\n"
         end
@@ -136,6 +141,12 @@ module Flakegate
         end
         b << "Reproduce:\n\n```sh\n#{r.repro}\n```\n\n" unless r.repro.empty?
         b << "</details>\n"
+      end
+
+      Format.clusters(results).each_with_index do |(sig, rs), i|
+        b << "\n#### Tests that fail together\n\n" if i.zero?
+        b << "#{rs.size} tests fail with the same error, `#{cell(sig)}`: #{rs.map { |r| "`#{cell(r.display_name)}`" }.join(", ")}. " \
+             "#{Format::CLUSTER_ADVICE}.\n\n"
       end
 
       if order.any?
@@ -180,6 +191,14 @@ module Flakegate
   module Format
     # LEAK_ADVICE says how to stop a test leaving threads running.
     LEAK_ADVICE = "stop every thread the test starts before it returns: join it, or signal it to stop through a Queue or a flag"
+    # MIN_CLUSTER is how many tests failing with one error make a cluster.
+    MIN_CLUSTER = 3
+    # CLUSTER_ADVICE says what tests failing with one error have in common.
+    CLUSTER_ADVICE = "One cause likely breaks them all, often a service, the network or the machine rather than each test: " \
+                     "fix it once, where they share it"
+    # FILES_ADVICE says how to stop a test leaving files open.
+    FILES_ADVICE = "close what the test opens: use the block form (File.open(path) { ... }) or close it in an ensure or teardown; " \
+                   "each run that leaves one open brings the process nearer its limit on open files, where every test fails"
     # NETWORK_ADVICE says how to stop a test depending on a real service.
     NETWORK_ADVICE = "stub the service (WebMock, VCR) or run a fake in-process; a test that talks to a real service fails " \
                      "whenever the service or the network does, often with many other tests at once"
@@ -194,7 +213,43 @@ module Flakegate
       # needs_details reports whether a test gets a details section: it failed,
       # errored, left threads running or left state changed.
       sig { params(r: Runner::Result).returns(T::Boolean) }
-      def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive? || r.state_left.any? || r.network.any?
+      def needs_details(r)
+        r.fails.positive? || !r.err.empty? || r.leaked.positive? || r.state_left.any? || r.network.any? || r.files_left.positive?
+      end
+
+      # files_summary says how many files a test left open, e.g. "12 after 12 runs, the first tmp/out.csv".
+      sig { params(r: Runner::Result).returns(String) }
+      def files_summary(r)
+        s = "#{r.files_left} after #{plural(r.files_runs, "run")}"
+        s += ", the first #{r.file_left}" unless r.file_left.empty?
+        s
+      end
+
+      # clusters groups the failed tests in results by the error they failed
+      # with (signature), keeping groups of MIN_CLUSTER or more, largest first.
+      # Most flaky tests fail together with others that share their cause,
+      # usually the network, a service or the machine (Parry et al.,
+      # "Systemic Flakiness", EASE 2025): one fix for the shared cause fixes
+      # them all, and none of them is flaky by itself.
+      sig { params(results: T::Array[Runner::Result]).returns(T::Array[[String, T::Array[Runner::Result]]]) }
+      def clusters(results)
+        failed = results.select { |r| r.fails.positive? && r.first_failure&.any? }
+        failed.group_by { |r| signature(Array(r.first_failure)) }
+              .reject { |sig, rs| sig.empty? || rs.size < MIN_CLUSTER }
+              .sort_by { |sig, rs| [-rs.size, sig] }
+      end
+
+      # signature is a failure's error without what differs between tests:
+      # its location, numbers, ids and quoted values, e.g. "Errno::ECONNREFUSED:
+      # Connection refused - connect(N) for ...".
+      sig { params(lines: T::Array[String]).returns(String) }
+      def signature(lines)
+        line = lines.find { |l| l.match?(/[A-Z]\w*(::\w+)*(Error|Exception|Refused|Timeout|NotFound|Invalid)\b|Errno::/) } || lines.first.to_s
+        line.sub(/\A\S+:\d+:(in [^:]+:)?\s*/, "")
+            .gsub(/"[^"]*"|'[^']*'/, "...")
+            .gsub(/0x\h+/, "N").gsub(/\d+/, "N")
+            .strip[0, 120].to_s
+      end
 
       # order_title says which test fails after which, e.g. "Order totals (spec/a_spec.rb:9) fails after Cart (spec/b_spec.rb:4)".
       sig { params(d: Runner::OrderDep).returns(String) }
@@ -229,6 +284,7 @@ module Flakegate
         v += "; leaves threads running" if r.leaked.positive?
         v += "; leaves state changed" if r.state_left.any?
         v += "; talks to the network" if r.network.any?
+        v += "; leaves files open" if r.files_left.positive?
         v
       end
 

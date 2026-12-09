@@ -114,6 +114,23 @@ class ReportTest < Minitest::Test
     assert_includes got, "Where failing runs differ from passing ones:\n\n```text\napp/a.rb:16 runs only when it fails (in 4 of 4"
   end
 
+  def test_signature
+    assert_equal "Errno::ECONNREFUSED: Connection refused - connect(N) for ...:N",
+                 Format.signature(["spec/a_spec.rb:12: Errno::ECONNREFUSED: Connection refused - connect(2) for \"127.0.0.1\":6379"])
+    assert_equal "Expected N, got N.", Format.signature(["test/a_test.rb:5: Expected 1, got 2."])
+  end
+
+  # Three or more tests failing with one error are one cause, reported together.
+  def test_markdown_report_clusters
+    down = ->(t, port) { Runner::Result.new(file: "spec/#{t}_spec.rb", test: "1", name: t, passes: 8, fails: 2,
+                                            first_failure: ["spec/#{t}_spec.rb:9: Redis::CannotConnectError: Error connecting to Redis on 127.0.0.1:#{port}"]) }
+    other = Runner::Result.new(file: "spec/d_spec.rb", test: "1", name: "d", passes: 8, fails: 2, first_failure: ["spec/d_spec.rb:3: expected 1, got 2"])
+    got = MdReport.new(results: [down.call("a", 6379), down.call("b", 6380), down.call("c", 6379), other]).to_s
+    assert_includes got, "#### Tests that fail together"
+    assert_includes got, "3 tests fail with the same error, `Redis::CannotConnectError: Error connecting to Redis on N.N.N.N:N`: `a`, `b`, `c`."
+    refute_includes got, "`d`."
+  end
+
   def test_markdown_report_order
     victim = Runner::GroupTest.new(key: "./spec/cache_spec.rb[1:1]", file: "spec/cache_spec.rb", line: 4, name: "Cache starts empty")
     polluter = Runner::GroupTest.new(key: "./spec/user_spec.rb[1:2]", file: "spec/user_spec.rb", line: 9, name: "User caches admin")

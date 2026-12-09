@@ -36,6 +36,16 @@ class LeakyTest < Minitest::Test
     Thread.new { BLOCK.pop }.name = "fast-worker-1"
   end
 
+  # test_opens_file opens a file every run and keeps it open.
+  def test_opens_file
+    (@@files ||= []) << File.open(__FILE__) # rubocop:disable Style/ClassVars
+  end
+
+  # test_reads_file opens a file and closes it.
+  def test_reads_file
+    File.open(__FILE__, &:readline)
+  end
+
   # test_clean waits for the thread it starts.
   def test_clean
     Thread.new { 1 + 1 }.join
