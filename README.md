@@ -180,6 +180,13 @@ CartTest#test_add_item flaky
     app/models/cart.rb:45 runs only when it passes (in 0 of 5 failing runs, 37 of 37 passing)
 ```
 
+flakegate also reports tests that leave files or sockets open, about one or
+more per run: each run brings the process nearer its limit on open files,
+where every test fails. And when three or more tests fail with the same
+error (numbers and quoted values aside), it says so: tests that fail
+together usually share one cause, a service, the network or the machine,
+and one fix there fixes them all.
+
 flakegate also reports tests that connect to hosts beyond this machine and
 its private network (where CI's database and cache services are): a test
 that talks to a real service fails whenever the service or the network

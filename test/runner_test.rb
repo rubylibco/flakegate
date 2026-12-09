@@ -76,6 +76,16 @@ class RunnerTest < Minitest::Test
     assert_match(/names \d+ examples/, err.message)
   end
 
+  # Files a test leaves open, about one per run, are reported; one it closes is not.
+  def test_run_reports_files_left_open
+    opens, reads = %w[test_opens_file test_reads_file].map do |t|
+      T.must(Runner.run(Runner::Options.new(dir: ROOT, file: LEAKY, tests: [t], count: 5, leaks: true)).first)
+    end
+    opens = T.must(opens)
+    assert_equal [4, 4, "test/fixtures/leaky/leaky_test.rb"], [opens.files_left, opens.files_runs, opens.file_left]
+    assert_equal 0, T.must(reads).files_left
+  end
+
   # Shared state a test leaves changed is reported; state set on first use,
   # as a cache is, or changed and put back, is not.
   def test_run_reports_state_left_changed

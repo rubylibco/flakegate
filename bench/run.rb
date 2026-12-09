@@ -41,7 +41,7 @@ rows = cases.map do |c|
   caught = case c.kind
            when :flaky then code == 1
            when :polluter then c.found.match?(text)
-           else code.zero? && !text.match?(/leaves (state changed|threads running)/)
+           else code.zero? && !text.match?(/leaves (state changed|threads running|files open)|talks to the network/)
            end
   cause_ok = c.kind == :flaky && caught ? c.cause.match?(text) : nil
   cause = text[/likely cause: ([^:\n]+)/, 1] || (text.include?("fails after") ? "fails after another test" : "")
