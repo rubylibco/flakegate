@@ -42,11 +42,14 @@ module Flakegate
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos or ,unordered")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered or ,pair")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("chaos", :bool, true, "also run with threads switched and delayed at random and sleeps stretched, to expose races and fixed waits")
         fs.define("unordered", :bool, true, "also run with unordered results shuffled (SQL with no ORDER BY, Dir.children), " \
                                             "to expose tests that assume their order")
+        fs.define("pair", :string, "auto", "also run two copies of each test at once, as parallel CI does, to expose shared ports, files " \
+                                            "and keys: true, false, or auto (when the project uses parallel_tests, flatware, turbo_tests or parallelize)")
+        fs.define("network", :bool, true, "report hosts beyond this machine and its private network that a test connects to")
         fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
         fs.define("state", :bool, true, "report shared state a test leaves changed after it ends: env vars, globals, " \
@@ -80,6 +83,14 @@ module Flakegate
           return 2
         end
         ruby = fs.string("ruby").empty? ? nil : fs.string("ruby").split
+        pair = case fs.string("pair")
+               when "auto" then Runner.parallel_project?(".")
+               when "true" then true
+               when "false" then false
+               else
+                 stderr.puts "flakegate: -pair: want true, false or auto, got #{fs.string("pair").inspect}"
+                 return 2
+               end
 
         names = fs.string("test").split(/,(?![^\[]*\])/).map(&:strip).reject(&:empty?)
 
@@ -128,8 +139,8 @@ module Flakegate
           else
             rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
-              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered")), ruby: ruby,
-              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"),
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair), ruby: ruby,
+              workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"), network: fs.bool("network"),
               parallel: [fs.int("parallel"), 1].max
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
@@ -221,13 +232,16 @@ module Flakegate
       # the test alone while every CPU is kept busy, and alone in a time zone
       # whose date differs from UTC's, alone under chaos, and alone with
       # unordered results shuffled.
-      sig { params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean).returns(T::Array[Runner::Condition]) }
-      def conditions(stress, tz = true, chaos = true, unordered = true)
+      sig do
+        params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean, pair: T::Boolean).returns(T::Array[Runner::Condition])
+      end
+      def conditions(stress, tz = true, chaos = true, unordered = true, pair = false)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, chaos: true) if chaos
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, unordered: true) if unordered
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, pair: true) if pair
         cs
       end
 
@@ -313,6 +327,10 @@ module Flakegate
           w.puts "  to fix the leak: #{Format::LEAK_ADVICE}"
           w.puts "  first thread left running:"
           r.leak.each { |l| w.puts "    #{l.strip}" }
+        end
+        if r.network.any?
+          w.puts "  talks to the network: #{r.network.join(", ")}"
+          w.puts "  to fix it: #{Format::NETWORK_ADVICE}"
         end
         if r.state_left.any?
           w.puts "  leaves state changed:"

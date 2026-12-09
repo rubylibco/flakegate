@@ -6,6 +6,7 @@ require_relative "state"
 require_relative "trace"
 require_relative "chaos"
 require_relative "unordered"
+require_relative "network"
 
 module Flakegate
   # Driver holds what the test drivers share. A driver runs inside the
@@ -23,6 +24,7 @@ module Flakegate
   #   {"op":"run",...,"state":true}                       and report shared state their first run in this process leaves changed
   #   {"op":"run",...,"chaos":true}                       with threads switched and delayed at random (see chaos.rb)
   #   {"op":"run",...,"unordered":true}                   with unordered results shuffled (see unordered.rb)
+  #   {"op":"run",...,"network":true}                     and report the hosts beyond this machine they connect to
   #   {"op":"run",...,"trace":true}                       and report the project's lines some runs execute and others do not
   #   {"op":"run",...,"tz":"Etc/GMT-14"}                  with the local time zone set to that
   #   {"op":"shuffle","tests":[],"seed":4242}             run every test (or those keys) once, in a random order
@@ -37,6 +39,7 @@ module Flakegate
   #   {"event":"timing","seconds":1.25}
   #   {"event":"leaks","count":2,"runs":4,"stack":["thread ... is sleeping", ...]}
   #   {"event":"state","changes":["ENV[\"API_URL\"] was set", "Cart.@@tax changed from 0.2 to 0.25"]}
+  #   {"event":"network","hosts":["api.example.com:443"]}
   #   {"event":"lines","fails":3,"passes":27,"lines":[["app/models/cart.rb",42,3,0], ...]}  (path, line, failing and passing runs that ran it)
   #   {"event":"pass","test":"./spec/a_spec.rb[1:2]","file":"spec/a_spec.rb","line":7,"name":"A works"}  (shuffle, in run order)
   #   {"event":"done"}
@@ -137,6 +140,7 @@ module Flakegate
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       seed = cmd.fetch("seed").to_i
       Chaos.enable(seed) if cmd["chaos"]
+      Network.start if cmd["network"]
       Unordered.enable(seed) if cmd["unordered"]
       cmd.fetch("count").times do |i|
         run_seed = (seed + i) % 0xFFFF
@@ -174,6 +178,7 @@ module Flakegate
         @ran[wanted.keys.sort] = true
       end
       Chaos.disable if cmd["chaos"]
+      events.emit("event" => "network", "hosts" => Network.stop) if cmd["network"]
       Unordered.disable if cmd["unordered"]
       ENV["TZ"] = tz_was if cmd["tz"]
       # The time the runs took, without loading: the runner budgets by it.

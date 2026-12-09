@@ -14,22 +14,24 @@ module Flakegate
     # leaves behind) or :stable (flakegate should find nothing). found is what
     # the report must say for a polluter; cause, what the likely cause should
     # match for a flaky test.
-    Case = Struct.new(:file, :test, :kind, :category, :cause, :found, keyword_init: true) do
+    # args are extra flakegate flags the case needs, e.g. -pair true for a
+    # project that runs its tests in parallel processes.
+    Case = Struct.new(:file, :test, :kind, :category, :cause, :found, :args, keyword_init: true) do
       def location = "#{file}:#{test}"
     end
 
     DIR = "bench/fixtures"
 
-    def self.flaky(file, test, category, cause)
-      Case.new(file: "#{DIR}/#{file}", test: test, kind: :flaky, category: category, cause: cause)
+    def self.flaky(file, test, category, cause, args: [])
+      Case.new(file: "#{DIR}/#{file}", test: test, kind: :flaky, category: category, cause: cause, args: args)
     end
 
     def self.polluter(file, test, category, found)
-      Case.new(file: "#{DIR}/#{file}", test: test, kind: :polluter, category: category, found: found)
+      Case.new(file: "#{DIR}/#{file}", test: test, kind: :polluter, category: category, found: found, args: [])
     end
 
     def self.stable(test)
-      Case.new(file: "#{DIR}/stable/stable_test.rb", test: test, kind: :stable, category: "stable")
+      Case.new(file: "#{DIR}/stable/stable_test.rb", test: test, kind: :stable, category: "stable", args: %w[-pair true]) # pair-safe too
     end
 
     TIMING = /likely cause: (async wait|timing)/
@@ -46,12 +48,14 @@ module Flakegate
       flaky("random/random_test.rb", "test_random_quantity", "randomness", /likely cause: randomness/),
       flaky("random/random_test.rb", "test_random_names", "randomness", /likely cause: randomness/),
       flaky("unordered/listing_test.rb", "test_first_entry", "unordered results", /likely cause: unordered results/),
-      flaky("network/port_test.rb", "test_fixed_port", "network", /likely cause: (network or port|shared resource)/),
-      flaky("shared/shared_file_test.rb", "test_fixed_file", "shared resource", /likely cause: shared resource/),
+      # These two collide only when two copies run at once: cases for a project whose CI runs tests in parallel.
+      flaky("network/port_test.rb", "test_fixed_port", "network", /likely cause: (network or port|shared resource)/, args: %w[-pair true]),
+      flaky("shared/shared_file_test.rb", "test_fixed_file", "shared resource", /likely cause: shared resource/, args: %w[-pair true]),
       polluter("leaks/leaks_test.rb", "test_sets_env", "pollution", /leaves state changed/),
       polluter("leaks/leaks_test.rb", "test_sets_mode", "pollution", /leaves state changed/),
       polluter("leaks/leaks_test.rb", "test_leaks_thread", "leak", /leaves threads running/),
       polluter("leaks/leaks_test.rb", "test_leaks_files", "leak", /leaves files open/),
+      polluter("network/api_test.rb", "test_calls_api", "network", /talks to the network: example\.com:80/),
       *%w[test_joins_worker test_sorted_listing test_ephemeral_port test_own_tmpdir test_restores_env
           test_synchronized_counter test_slow_but_stable].map { |t| stable(t) },
     ].freeze

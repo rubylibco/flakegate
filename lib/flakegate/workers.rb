@@ -329,7 +329,8 @@ module Flakegate
     class Workers
       extend T::Sig
 
-      Key = T.type_alias { [String, String, String, T::Array[String], T.nilable(T::Array[String])] }
+      # dir, file, scope, tests (alone only), ruby, and which copy (see Condition#pair)
+      Key = T.type_alias { [String, String, String, T::Array[String], T.nilable(T::Array[String]), Integer] }
       PreloadKey = T.type_alias { [String, Symbol, T.nilable(T::Array[String])] }
 
       sig { returns(Integer) }
@@ -354,9 +355,9 @@ module Flakegate
       # there is none or the last one died.
       sig do
         params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String]),
-               cancel: T.nilable(Cancel)).returns(Worker)
+               cancel: T.nilable(Cancel), copy: Integer).returns(Worker)
       end
-      def get(dir, file, scope, tests, ruby, cancel: nil) = @lock.synchronize { get_locked(dir, file, scope, tests, ruby, cancel) }
+      def get(dir, file, scope, tests, ruby, cancel: nil, copy: 0) = @lock.synchronize { get_locked(dir, file, scope, tests, ruby, cancel, copy) }
 
       # fresh starts a worker that runs fw's tests in group, a directory,
       # together, for one call: each call gets a new process, so no run leaves
@@ -400,10 +401,10 @@ module Flakegate
 
       sig do
         params(dir: String, file: String, scope: Scope, tests: T::Array[String], ruby: T.nilable(T::Array[String]),
-               cancel: T.nilable(Cancel)).returns(Worker)
+               cancel: T.nilable(Cancel), copy: Integer).returns(Worker)
       end
-      def get_locked(dir, file, scope, tests, ruby, cancel)
-        key = [dir, file, scope.serialize, scope == Scope::Alone ? tests.sort : [], ruby]
+      def get_locked(dir, file, scope, tests, ruby, cancel, copy)
+        key = [dir, file, scope.serialize, scope == Scope::Alone ? tests.sort : [], ruby, copy]
         w = @by_key[key]
         return w if w&.alive?
 

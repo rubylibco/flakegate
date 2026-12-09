@@ -179,6 +179,42 @@ class RunnerTest < Minitest::Test
     assert_equal want, got
   end
 
+  # Two copies at once collide on a fixed port; with a port the OS picks they
+  # do not, and each copy's runs count.
+  def test_run_pair_condition
+    file = "#{FIXTURES}/shared/shared_test.rb"
+    pair = Runner::Condition.new(pair: true)
+    fixed, = Runner.run(run_opts(file: file, tests: ["test_fixed_port"], count: 15, condition: pair))
+    any, = Runner.run(run_opts(file: file, tests: ["test_any_port"], count: 15, condition: pair))
+    alone, = Runner.run(run_opts(file: file, tests: ["test_fixed_port"], count: 15))
+    assert_operator T.must(fixed).fails, :>, 0, "fixed port, two copies"
+    assert_match(/EADDRINUSE|Address already in use/, Array(T.must(fixed).first_failure).join)
+    assert_equal ["stable", 30], [T.must(any).status, T.must(any).runs]
+    assert_equal "stable", T.must(alone).status
+  end
+
+  # Connections beyond this machine are reported; local ones are not.
+  def test_run_reports_network
+    file = "#{FIXTURES}/shared/shared_test.rb"
+    out, local = %w[test_connects_out test_connects_local].map do |t|
+      T.must(Runner.run(Runner::Options.new(dir: ROOT, file: file, tests: [t], count: 2, network: true)).first)
+    end
+    assert_equal ["example.com:80"], T.must(out).network
+    assert_empty T.must(local).network
+  end
+
+  def test_parallel_project
+    Dir.mktmpdir do |dir|
+      refute Runner.parallel_project?(dir)
+      File.write(File.join(dir, "Gemfile.lock"), "GEM\n  specs:\n    parallel_tests (4.7.1)\n")
+      assert Runner.parallel_project?(dir)
+      File.write(File.join(dir, "Gemfile.lock"), "GEM\n  specs:\n    rails (8.0.0)\n")
+      FileUtils.mkdir_p(File.join(dir, "test"))
+      File.write(File.join(dir, "test/test_helper.rb"), "class ActiveSupport::TestCase\n  parallelize(workers: :number_of_processors)\nend\n")
+      assert Runner.parallel_project?(dir)
+    end
+  end
+
   # A probe condition stops at PROBE_RUNS, and its time goes to the others.
   def test_run_budget_caps_probe_conditions
     conds = [Runner::Condition.new, Runner::Condition.new(unordered: true)]
@@ -267,6 +303,7 @@ class RunnerTest < Minitest::Test
     assert_equal Runner::Condition.new(chaos: true), Runner::Condition.parse("alone,chaos")
     refute_equal Runner::Condition.new(chaos: true), Runner::Condition.new
     assert_equal Runner::Condition.new(unordered: true), Runner::Condition.parse("alone,unordered")
+    assert_equal "alone,pair", Runner::Condition.parse("alone,pair").to_s
     assert_equal [false, true, true], [Runner::Condition.new(chaos: true), Runner::Condition.new(tz: true),
                                        Runner::Condition.new(unordered: true)].map(&:probe)
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }

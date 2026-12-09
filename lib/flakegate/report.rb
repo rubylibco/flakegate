@@ -43,6 +43,8 @@ module Flakegate
       elsif leaking > 1
         notes << "#{leaking} leave threads running"
       end
+      talking = results.count { |r| r.network.any? }
+      notes << "#{talking} #{talking == 1 ? "talks" : "talk"} to the network" if talking.positive?
       changing = results.count { |r| r.state_left.any? }
       if changing == 1
         notes << "1 leaves state changed"
@@ -124,6 +126,9 @@ module Flakegate
           r.leak.each { |l| b << "#{l.rstrip}\n" }
           b << "```\n\n"
         end
+        if r.network.any?
+          b << "**Talks to the network:** #{r.network.map { |h| "`#{h}`" }.join(", ")}. To fix it, #{Format::NETWORK_ADVICE}.\n\n"
+        end
         if r.state_left.any?
           b << "**Leaves state changed.** To fix it, #{Format::STATE_ADVICE}.\n\n```text\n"
           r.state_left.each { |l| b << "#{l}\n" }
@@ -175,6 +180,9 @@ module Flakegate
   module Format
     # LEAK_ADVICE says how to stop a test leaving threads running.
     LEAK_ADVICE = "stop every thread the test starts before it returns: join it, or signal it to stop through a Queue or a flag"
+    # NETWORK_ADVICE says how to stop a test depending on a real service.
+    NETWORK_ADVICE = "stub the service (WebMock, VCR) or run a fake in-process; a test that talks to a real service fails " \
+                     "whenever the service or the network does, often with many other tests at once"
     # STATE_ADVICE says how to stop a test leaving shared state changed.
     STATE_ADVICE = "restore what it changes in teardown or an after hook (env vars, globals, class settings, caches), " \
                    "undo time travel (travel_back, Timecop.return), and create database rows inside the test's transaction; " \
@@ -186,7 +194,7 @@ module Flakegate
       # needs_details reports whether a test gets a details section: it failed,
       # errored, left threads running or left state changed.
       sig { params(r: Runner::Result).returns(T::Boolean) }
-      def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive? || r.state_left.any?
+      def needs_details(r) = r.fails.positive? || !r.err.empty? || r.leaked.positive? || r.state_left.any? || r.network.any?
 
       # order_title says which test fails after which, e.g. "Order totals (spec/a_spec.rb:9) fails after Cart (spec/b_spec.rb:4)".
       sig { params(d: Runner::OrderDep).returns(String) }
@@ -220,6 +228,7 @@ module Flakegate
         v = fail_verdict(r)
         v += "; leaves threads running" if r.leaked.positive?
         v += "; leaves state changed" if r.state_left.any?
+        v += "; talks to the network" if r.network.any?
         v
       end
 
