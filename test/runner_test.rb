@@ -2,6 +2,7 @@
 # frozen_string_literal: true
 
 require "test_helper"
+require "tmpdir"
 
 class RunnerTest < Minitest::Test
   include Flakegate
@@ -330,6 +331,21 @@ class RunnerTest < Minitest::Test
     assert_match "budget ran out", Format.verdict(T.must(results.last))
     assert_operator Runner.now - start, :<, 4.0
     assert_operator T.must(results.first).wall, :>=, 1.2
+  end
+
+  # Suite hooks run once per process, around all its runs, as in one
+  # `rspec` process: not once per rerun.
+  def test_rspec_suite_hooks_run_once_per_process
+    Dir.mktmpdir do |tmp|
+      log = File.join(tmp, "suite.log")
+      ENV["FLAKEGATE_SUITE_LOG"] = log
+      r = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: "#{FIXTURES}/suite/suite_spec.rb", tests: ["17"], count: 20)).first)
+      assert_equal ["stable", 20], [r.status, r.runs]
+      assert_operator r.seconds, :<, 1.0 # 20 runs, not 20 times the hook's 0.1s
+      assert_equal %w[before after], File.readlines(log, chomp: true)
+    ensure
+      ENV.delete("FLAKEGATE_SUITE_LOG")
+    end
   end
 
   # A thread left running is reported with where it waits and who started

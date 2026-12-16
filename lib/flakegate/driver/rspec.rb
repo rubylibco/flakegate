@@ -103,7 +103,21 @@ class FlakegateRSpecAdapter
     end
   end
 
+  # finish runs the after(:suite) hooks, once the process serves no more runs.
+  def finish
+    return unless @suite_started
+
+    config = RSpec.configuration
+    config.send(:run_suite_hooks, "an `after(:suite)` hook", config.instance_variable_get(:@after_suite_hooks))
+  end
+
   private
+
+  # suite_hook_lists are RSpec's before(:suite) and after(:suite) hooks, or none on an RSpec without them.
+  def suite_hook_lists
+    config = RSpec.configuration
+    %i[@before_suite_hooks @after_suite_hooks].map { |v| config.instance_variable_get(v) if config.instance_variable_defined?(v) }.compact
+  end
 
   # all_examples are the file's examples, from one dry run made on first use.
   def all_examples
@@ -117,15 +131,45 @@ class FlakegateRSpecAdapter
     RSpec.configuration.instance_variable_set(:@preferred_options, @base_options.dup)
     err = StringIO.new
     runner = RSpec::Core::Runner.new(RSpec::Core::ConfigurationOptions.new(argv))
+    suite_hooks = suite_hook_lists.map(&:dup)
     runner.setup(err, NULL_OUT)
+    # Loading a spec file again registers again the suite hooks it declares
+    # in RSpec.configure: keep only those of its first load.
+    if @loaded_once
+      suite_hook_lists.zip(suite_hooks).each { |list, was| list.replace(was) }
+    else
+      @loaded_once = true
+    end
     if RSpec.world.wants_to_quit || (RSpec.world.respond_to?(:rspec_is_quitting) && RSpec.world.rspec_is_quitting)
       @events.error("loading #{argv.first}: #{err.string.strip}")
       exit 3
     end
     collector = FlakegateCollector.new
     RSpec.configuration.reporter.register_listener(collector, :example_passed, :example_failed, :example_pending)
-    runner.run_specs(RSpec.world.ordered_example_groups)
+    run_groups(runner, RSpec.world.ordered_example_groups)
     collector.finished
+  end
+
+  # run_groups runs the example groups as run_specs does, but with the
+  # before(:suite) hooks only before the first run in this process and the
+  # after(:suite) hooks at its end (finish), as one `rspec` process runs
+  # them around all its examples. run_specs runs them around every call, so
+  # every rerun paid for them (DatabaseCleaner truncating every table,
+  # seeding, compiling assets) and set up afresh what a real process sets up
+  # once. Without the internals this needs, it falls back to run_specs.
+  def run_groups(runner, groups)
+    config = RSpec.configuration
+    unless !config.dry_run? && config.respond_to?(:run_suite_hooks, true) && config.instance_variable_defined?(:@before_suite_hooks)
+      return runner.run_specs(groups)
+    end
+
+    config.reporter.report(RSpec.world.example_count(groups)) do |reporter|
+      unless @suite_started
+        @suite_started = true
+        config.send(:run_suite_hooks, "a `before(:suite)` hook", config.instance_variable_get(:@before_suite_hooks))
+      end
+      groups.map { |g| g.run(reporter) }.all?
+    end
   end
 
   def failure_output(example)
