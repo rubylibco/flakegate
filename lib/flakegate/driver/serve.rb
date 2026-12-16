@@ -108,6 +108,7 @@ module Flakegate
         run(adapter, events, tests, resolved, cmd) if cmd["op"] == "run"
         events.emit("event" => "done")
       end
+      adapter.finish if adapter.respond_to?(:finish)
     end
 
     # shuffle runs the tests once in a random order: see run_shuffled above.
