@@ -333,6 +333,20 @@ class RunnerTest < Minitest::Test
     assert_operator T.must(results.first).wall, :>=, 1.2
   end
 
+  # No worker outlives its file's turn: each holds a loaded app, and a run
+  # over hundreds of files must not keep hundreds of them.
+  def test_run_budget_ends_workers_after_their_file
+    workers = Runner::Workers.new
+    targets = [[FLAKY, "test_stable"], ["#{FIXTURES}/slow/slow_test.rb", "test_a"], ["#{FIXTURES}/slow/slow_file_test.rb", "test_fast"]]
+              .map { |f, t| Runner::Target.new(dir: ROOT, file: f, test: t) }
+    results, = Runner.run_budget(targets, Runner::Budget.new(total: 3.0, max_runs: 50, workers: workers,
+                                                             conditions: [Runner::Condition.new, Runner::Condition.new(scope: Runner::Scope::WithFile)]))
+    assert_equal %w[stable stable stable], results.map(&:status)
+    assert_equal 0, workers.live
+  ensure
+    workers&.close
+  end
+
   # Suite hooks run once per process, around all its runs, as in one
   # `rspec` process: not once per rerun.
   def test_rspec_suite_hooks_run_once_per_process
