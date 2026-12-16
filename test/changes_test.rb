@@ -257,6 +257,91 @@ class ChangesTest < Minitest::Test
     assert_equal want, got, got.map(&:inspect).join("\n")
   end
 
+  # Common names (initialize, read, account) defined in many classes do not
+  # pull in every test that calls a method of that name: Foo.new reaches
+  # only Foo's initialize, a call on an unknown receiver only the classes
+  # its file names, and a subject only the examples in its group.
+  def test_find_common_names
+    others = %w[Alpha Beta Gamma Delta].map do |k|
+      ["app/#{k.downcase}.rb", "class #{k}\n  def initialize = @x = 1\n  def read = 1\n  def account = 1\nend\n"]
+    end.to_h
+    got = find_changes(others.merge({
+      "app/timer.rb" => <<~RUBY,
+        class Timer < Base
+          include Ticking
+
+          def initialize
+            @started = 0 # CHANGE
+          end
+
+          def read = 1 # CHANGE
+
+          def account = 2 # CHANGE
+
+          def stop = tick
+        end
+      RUBY
+      "app/ticking.rb" => <<~RUBY,
+        module Ticking
+          def tick = 1 # CHANGE
+
+          module ClassMethods
+            def build = 1 # CHANGE
+          end
+        end
+      RUBY
+      "app/plain.rb" => "class Plain\n  def go = 1\nend\n",
+      "spec/timer_spec.rb" => <<~RUBY,
+        RSpec.describe Timer do
+          subject(:timer) { described_class.new }
+
+          it("reads") { expect(timer.read).to eq(1) }
+          it("stops") { timer.stop }
+          it("builds") { Timer.build }
+        end
+
+        RSpec.describe "Other" do
+          it("has its own subject") { subject }
+        end
+      RUBY
+      "spec/alpha_spec.rb" => <<~RUBY,
+        RSpec.describe Alpha do
+          it("reads") { Alpha.new.read }
+          it("goes") { Plain.new.go }
+          it("reads anything") { thing.read }
+        end
+      RUBY
+      "test/system/pages_test.rb" => <<~RUBY,
+        class PagesTest < Minitest::Test
+          def subject = Plain.new
+
+          def test_visits
+            subject.go
+            page.account
+          end
+        end
+      RUBY
+    }))
+    want = [
+      ["spec/timer_spec.rb", "Timer reads", "uses changed Timer#read"],
+      ["spec/timer_spec.rb", "Timer stops", "uses changed Ticking#tick"],
+      ["spec/timer_spec.rb", "Timer builds", "uses changed Ticking::ClassMethods#build"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+  end
+
+  # described_class is the class the outermost describe names, so
+  # described_class.new reaches its initialize, and only its.
+  def test_find_described_class
+    got = find_changes({
+      "app/timer.rb" => "class Timer\n  def initialize\n    @t = 0 # CHANGE\n  end\nend\n",
+      "app/clock.rb" => "class Clock\n  def initialize = nil\nend\n",
+      "spec/timer_spec.rb" => "RSpec.describe Timer do\n  it(\"starts\") { described_class.new }\nend\n",
+      "spec/clock_spec.rb" => "RSpec.describe Clock do\n  it(\"starts\") { described_class.new }\nend\n",
+    })
+    assert_equal [["spec/timer_spec.rb", "Timer starts", "uses changed Timer#initialize"]], got
+  end
+
   # Top-level code runs before tests: a helper's before every test of its
   # framework, a test file's before the tests in it.
   def test_find_globals

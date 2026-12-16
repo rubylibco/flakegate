@@ -43,6 +43,7 @@ module Flakegate
                                        "FILE:LINE, FILE:test_name, or names in -file")
         fs.define("budget", :duration, 60.0, "total time to spend rerunning tests")
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
+        fs.define("max-tests", :int, 2000, "most affected tests to rerun: the ones that use the change most directly, and the tests that changed")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
         fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered, ,pair, ,travel or ,cold")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
@@ -118,6 +119,14 @@ module Flakegate
             return write_markdown(markdown, md, stderr) ? 0 : 2
           end
           stdout.puts "#{Format.plural(found.size, "test")} affected since #{base}:"
+          found = prioritize(found)
+          max_tests = fs.int("max-tests")
+          if max_tests.positive? && found.size > max_tests
+            cut = T.must(found[max_tests - 1]).depth
+            found = found.first(max_tests)
+            stdout.puts "  rerunning the #{max_tests} that use the change most directly (up to #{Format.plural(cut, "step")} away); " \
+                        "-max-tests sets how many"
+          end
           rows = found.map do |t|
             targets << Runner::Target.new(file: t.file, test: t.line.to_s, weight: t.weight)
             why = t.risks.empty? ? t.reason : "#{t.reason}; more runs: #{t.risks.join(", ")}"
@@ -289,6 +298,13 @@ module Flakegate
       end
 
       private
+
+      # prioritize orders affected tests by how directly they use the change:
+      # tests that changed, then those that call it, and so on; within that,
+      # riskier first, then by file and line. Tests run in this order, so a
+      # budget too small for all of them is spent on the likeliest.
+      sig { params(found: T::Array[Changes::Test]).returns(T::Array[Changes::Test]) }
+      def prioritize(found) = found.sort_by { |t| [t.depth, -t.weight, t.file, t.line] }
 
       # over_budget explains a run that took well over its budget: what took
       # the time, and the test that took the most.
