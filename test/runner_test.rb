@@ -336,8 +336,8 @@ class RunnerTest < Minitest::Test
   # over hundreds of files must not keep hundreds of them.
   def test_run_budget_ends_workers_after_their_file
     workers = Runner::Workers.new
-    targets = [FLAKY, "#{FIXTURES}/slow/slow_test.rb", "#{FIXTURES}/slow/slow_file_test.rb"].zip(%w[test_stable test_a test_fast])
-                                                                                          .map { |f, t| Runner::Target.new(dir: ROOT, file: f, test: t) }
+    targets = [[FLAKY, "test_stable"], ["#{FIXTURES}/slow/slow_test.rb", "test_a"], ["#{FIXTURES}/slow/slow_file_test.rb", "test_fast"]]
+              .map { |f, t| Runner::Target.new(dir: ROOT, file: f, test: t) }
     results, = Runner.run_budget(targets, Runner::Budget.new(total: 3.0, max_runs: 50, workers: workers,
                                                              conditions: [Runner::Condition.new, Runner::Condition.new(scope: Runner::Scope::WithFile)]))
     assert_equal %w[stable stable stable], results.map(&:status)
