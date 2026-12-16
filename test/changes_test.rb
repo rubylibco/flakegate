@@ -379,6 +379,80 @@ class ChangesTest < Minitest::Test
     assert_equal want, got, got.map(&:inspect).join("\n")
   end
 
+  # A factory reaches the tests that create it, through the lets and hooks
+  # that do, and the factories nested in it; a fixture or a schema table
+  # reaches the tests that load it by name or name its model; an
+  # initializer reaches every test, ranked after those.
+  def test_find_data_files
+    factories = <<~RUBY
+      FactoryBot.define do
+        factory :user, aliases: [:author] do
+          name { "a" } # CHANGE
+          factory :admin do
+            admin { true }
+          end
+        end
+
+        factory :post do
+          title { "t" }
+        end
+      end
+    RUBY
+    specs = {
+      "spec/user_spec.rb" => <<~RUBY,
+        RSpec.describe "users" do
+          let(:user) { create(:user) }
+          it("has a name") { expect(user.name).to eq("a") }
+          it("does not need one") { expect(1).to eq(1) }
+        end
+      RUBY
+      "spec/admin_spec.rb" => "RSpec.describe \"admins\" do\n  it(\"admins\") { build_stubbed :admin }\nend\n",
+      "spec/book_spec.rb" => "RSpec.describe \"books\" do\n  it(\"has an author\") { create(:book, author: create(:author)) }\nend\n",
+      "spec/post_spec.rb" => "RSpec.describe \"posts\" do\n  it(\"posts\") { create(:post) }\nend\n",
+    }
+    got = find_changes({ "spec/factories/users.rb" => factories, **specs })
+    want = [
+      ["spec/admin_spec.rb", "admins admins", "uses factory :user, :author, :admin (spec/factories/users.rb)"],
+      ["spec/book_spec.rb", "books has an author", "uses factory :user, :author, :admin (spec/factories/users.rb)"],
+      ["spec/user_spec.rb", "users has a name", "uses factory :user, :author, :admin (spec/factories/users.rb)"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+
+    tables = {
+      "test/fixtures/categories.yml" => "one:\n  name: a # CHANGE\n",
+      "db/schema.rb" => <<~RUBY,
+        ActiveRecord::Schema[7.1].define(version: 2026_01_01) do
+          create_table "orders", force: :cascade do |t|
+            t.string "state" # CHANGE
+          end
+
+          create_table "carts", force: :cascade do |t|
+            t.string "state"
+          end
+        end
+      RUBY
+      "test/category_test.rb" => "class CategoryTest < Minitest::Test\n  def test_one = categories(:one)\n  def test_none = 1\nend\n",
+      "test/order_test.rb" => "class OrderTest < Minitest::Test\n  def test_total = Order.new\nend\n",
+      "test/cart_test.rb" => "class CartTest < Minitest::Test\n  def test_total = Cart.new\nend\n",
+    }
+    got = find_changes(tables)
+    want = [
+      ["test/category_test.rb", "CategoryTest#test_one", "uses table categories (test/fixtures/categories.yml)"],
+      ["test/order_test.rb", "OrderTest#test_total", "uses table orders (db/schema.rb)"],
+    ]
+    assert_equal want, got, got.map(&:inspect).join("\n")
+
+    got = find_changes({ "config/initializers/cache.rb" => "Rails.cache = :memory # CHANGE\n",
+                         "config/locales/en.yml" => "en:\n  hi: Hi # CHANGE\n", **specs })
+    assert_equal 5, got.size
+    assert(got.all? { |_, _, why| why == "loaded before every test: changed config/initializers/cache.rb" }, got.inspect)
+  end
+
+  def test_data_files_model
+    assert_equal %w[User Category Address OrderItem Status Sheep],
+                 %w[users categories addresses order_items statuses sheep].map { |t| Changes::DataFiles.model(t) }
+  end
+
   def test_risks
     assert_equal ["sleeps", "starts threads"], Changes.risks("Thread.new { work }\nsleep 0.1")
     assert_equal ["reads the clock"], Changes.risks("expect(Date.today).to eq(day)")

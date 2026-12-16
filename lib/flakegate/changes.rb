@@ -90,22 +90,26 @@ module Flakegate
       # find returns the tests affected by changes since the merge base of base
       # and HEAD, including uncommitted edits and untracked .rb files. dir must be
       # inside a git repository; the Ruby files under dir are analyzed, and
-      # Test#file is relative to dir.
+      # Test#file is relative to dir. Changes to factories, fixtures, the
+      # schema and app config reach tests too (see DataFiles).
       sig { params(dir: String, base: String, cancel: T.nilable(Cancel)).returns(T::Array[Test]) }
       def find(dir, base, cancel: nil)
         # Resolve symlinks so paths from git and from the file system agree (e.g. /var vs /private/var on macOS).
         dir = File.realpath(dir)
         root = File.realpath(git(cancel, dir, "rev-parse", "--show-toplevel"))
         merge_base = git(cancel, root, "merge-base", base, "HEAD")
+        # Ruby, and the data files DataFiles reads.
         diff = git(cancel, root, "-c", "core.quotePath=false", "diff", "-U0",
-                   "--no-color", "--no-ext-diff", "--find-renames", merge_base, "--", "*.rb")
+                   "--no-color", "--no-ext-diff", "--find-renames", merge_base, "--", "*.rb", "*.yml", "*.yaml", "*.sql")
         untracked = git(cancel, root, "-c", "core.quotePath=false", "ls-files",
-                        "--others", "--exclude-standard", "--", "*.rb")
+                        "--others", "--exclude-standard", "--", "*.rb", "*.yml", "*.yaml", "*.sql")
 
-        changed = T.let({}, T::Hash[String, T::Array[LineRange]]) # absolute path -> ranges
-        parse_diff(diff).each { |file, ranges| changed[File.join(root, file)] = ranges }
-        untracked.split("\n").each { |f| changed[File.join(root, f)] = [1..ALL_LINES] unless f.empty? }
-        return [] if changed.empty?
+        all = T.let({}, T::Hash[String, T::Array[LineRange]]) # absolute path -> ranges
+        parse_diff(diff).each { |file, ranges| all[File.join(root, file)] = ranges }
+        untracked.split("\n").each { |f| all[File.join(root, f)] = [1..ALL_LINES] unless f.empty? }
+        seeds = all.flat_map { |file, ranges| DataFiles.seeds(file, ranges) }
+        changed = all.select { |file, _| file.end_with?(".rb") }
+        return [] if changed.empty? && seeds.empty?
 
         listed = git(cancel, dir, "-c", "core.quotePath=false", "ls-files",
                      "--cached", "--others", "--exclude-standard", "--", "*.rb")
@@ -115,13 +119,57 @@ module Flakegate
         g = Graph.build(files)
         sources = T.let({}, T::Hash[String, T::Array[String]])
 
-        g.affected_tests(changed).filter_map do |test, cause, depth|
+        hits = T.let({}.compare_by_identity, T::Hash[Node, [String, Integer]]) # test -> reason, depth
+        add = lambda do |test, reason, depth|
+          was = hits[test]
+          hits[test] = [reason, depth] if was.nil? || depth < was[1]
+        end
+        g.affected_tests(changed).each do |test, cause, depth|
+          add.call(test, cause.equal?(test) ? "changed" : "uses changed #{cause.name}", depth)
+        end
+        seeds.each { |s| reach_seed(g, s, root, sources).each { |test, reason, depth| add.call(test, reason, depth) } }
+
+        hits.keys.sort_by(&:sort_key).filter_map do |test|
           rel = Pathname(test.file).relative_path_from(dir).to_s
           next if rel.start_with?("..")
 
-          reason = cause.equal?(test) ? "changed" : "uses changed #{cause.name}"
+          reason, depth = T.must(hits[test])
           Test.new(file: rel, line: test.first_line, name: test.name, reason: reason, risks: risks(test_code(test, sources)), depth: depth)
         end
+      end
+
+      # reach_seed returns the tests seed reaches, with the reason and depth
+      # for each: through the test-side declarations its words match (the
+      # factory or table is one use away from them), or every test under its
+      # root, ranked last (DataFiles::APP_WIDE_DEPTH).
+      sig do
+        params(g: Graph, seed: Seed, root: String, sources: T::Hash[String, T::Array[String]])
+          .returns(T::Array[[Node, String, Integer]])
+      end
+      def reach_seed(g, seed, root, sources)
+        rel = Pathname(seed.file).relative_path_from(root).to_s
+        under = "#{seed.root}/"
+        nodes = g.by_file.select { |f, _| f.start_with?(under) }.values.flatten
+        words = seed.words
+        unless words
+          return nodes.select { |n| n.kind == :test }.map { |t| [t, "loaded before every test: changed #{rel}", DataFiles::APP_WIDE_DEPTH] }
+        end
+
+        ranges = T.let({}, T::Hash[String, T::Array[LineRange]])
+        nodes.each do |n|
+          next unless %i[test let hook method part group].include?(n.kind)
+          next unless Pathname(n.file).relative_path_from(seed.root).each_filename.first.then { |top| %w[spec test].include?(top) }
+
+          lines = sources[n.file] ||= File.readlines(n.file)
+          # A group's own line only: the code in it belongs to its examples, hooks and lets.
+          last = n.kind == :group ? n.first_line : n.last_line
+          next unless words.match?(T.must(lines[(n.first_line - 1)..(last - 1)]).join)
+
+          (ranges[n.file] ||= []) << (n.first_line..last)
+        end
+        return [] if ranges.empty?
+
+        g.affected_tests(ranges).map { |t, _, depth| [t, "uses #{seed.label} (#{rel})", depth + 1] }
       end
 
       # risks lists the RISKS found in code.
