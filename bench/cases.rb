@@ -48,6 +48,7 @@ module Flakegate
       flaky("random/random_test.rb", "test_random_quantity", "randomness", /likely cause: randomness/),
       flaky("random/random_test.rb", "test_random_names", "randomness", /likely cause: randomness/),
       flaky("unordered/listing_test.rb", "test_first_entry", "unordered results", /likely cause: unordered results/),
+      flaky("cold/cold_test.rb", "test_counts_one_query", "first use", /likely cause: first use in a process/),
       # These two collide only when two copies run at once: cases for a project whose CI runs tests in parallel.
       flaky("network/port_test.rb", "test_fixed_port", "network", /likely cause: (network or port|shared resource)/, args: %w[-pair true]),
       flaky("shared/shared_file_test.rb", "test_fixed_file", "shared resource", /likely cause: shared resource/, args: %w[-pair true]),

@@ -273,6 +273,33 @@ class RunnerTest < Minitest::Test
     workers&.close
   end
 
+  # Warm, a test that fails only when it runs first in its process fails at
+  # most once per process; cold, every run is first, so it fails every
+  # time, and the diagnosis says so.
+  def test_cold_condition_exposes_first_use
+    file = "#{FIXTURES}/cold/cold_test.rb"
+    cold = T.must(Runner.run(Runner::Options.new(dir: ROOT, file: file, tests: ["test_counts_one_query"], count: 3,
+                                                 condition: Runner::Condition.new(cold: true), state: true, leaks: true)).first)
+    assert_equal [3, 0], [cold.fails, cold.passes]
+    assert_empty cold.state_left # nothing is checked around a cold run
+    assert_equal "bundle exec ruby -Itest #{file} --name '/test_counts_one_query\\z/'", cold.repro
+
+    workers = Runner::Workers.new
+    results, = Runner.run_budget([Runner::Target.new(dir: ROOT, file: file, test: "test_counts_one_query")],
+                                 Runner::Budget.new(total: 4.0, max_runs: 200, workers: workers,
+                                                    conditions: [Runner::Condition.new, Runner::Condition.new(cold: true)]))
+    r = T.must(results.first)
+    warm, cold_tally = r.tallies.map { |t| [t.fails, t.passes + t.fails] }
+    assert_equal [Runner::COLD_RUNS, Runner::COLD_RUNS], cold_tally
+    assert_operator T.must(warm)[1], :>, 10
+    assert_operator T.must(warm)[0], :<=, 1 # its process's first run
+    d = T.must(Diagnose.explain(r))
+    assert_equal "first use in a process", d.cause
+    assert_match "fails when it runs first in a new process (3/3)", d.to_s
+  ensure
+    workers&.close
+  end
+
   # A thread left running is reported with where it waits and who started
   # it; one that is still finishing, or that the test waits for, is not.
   def test_run_reports_leaked_threads
@@ -350,6 +377,9 @@ class RunnerTest < Minitest::Test
     assert_equal Runner::Condition.new(unordered: true), Runner::Condition.parse("alone,unordered")
     assert_equal "alone,pair", Runner::Condition.parse("alone,pair").to_s
     assert Runner::Condition.parse("alone,travel").probe
+    assert_equal Runner::Condition.new(cold: true), Runner::Condition.parse("alone,cold")
+    assert_equal "alone,cold", Runner::Condition.new(cold: true).to_s
+    assert_raises(ArgumentError) { Runner::Condition.parse("file,cold") }
     assert_equal [false, true, true], [Runner::Condition.new(chaos: true), Runner::Condition.new(tz: true),
                                        Runner::Condition.new(unordered: true)].map(&:probe)
     assert_raises(ArgumentError) { Runner::Condition.parse("cpu=4") }

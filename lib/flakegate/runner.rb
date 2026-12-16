@@ -52,11 +52,18 @@ module Flakegate
       # (Runner.travel_moments, driver/clock.rb), so a date bug that shows at
       # some moments fails now. Ruby only.
       const :travel, T::Boolean, default: false
+      # Run the test as the first and only test in a brand-new process, with
+      # nothing preloaded and nothing checked around it, as
+      # `bundle exec rspec FILE:LINE` does: once per process, so every run is
+      # the first. Warm processes hide a test that fails only when nothing
+      # ran before it (a connection, cache or class set up lazily on first
+      # use); CI's random order and sharding put it first now and then. Ruby only.
+      const :cold, T::Boolean, default: false
 
       sig { returns(String) }
       def to_s
         [scope.serialize, ("stress" if stress), ("tz" if tz), ("chaos" if chaos), ("unordered" if unordered), ("pair" if pair),
-         ("travel" if travel)].compact.join(",")
+         ("travel" if travel), ("cold" if cold)].compact.join(",")
       end
 
       # probe is whether the condition shows a fault in a few runs if it shows
@@ -70,24 +77,25 @@ module Flakegate
         return false unless other.is_a?(Condition)
 
         other.scope == scope && other.stress == stress && other.tz == tz && other.chaos == chaos && other.unordered == unordered &&
-          other.pair == pair && other.travel == travel
+          other.pair == pair && other.travel == travel && other.cold == cold
       end
       alias eql? ==
 
       sig { returns(Integer) }
-      def hash = [scope, stress, tz, chaos, unordered, pair, travel].hash
+      def hash = [scope, stress, tz, chaos, unordered, pair, travel, cold].hash
 
       # parse reads a condition as to_s writes it, e.g. "alone", "file,stress", "alone,tz" or "alone,chaos".
       sig { params(text: String).returns(Condition) }
       def self.parse(text)
         name, *rest = text.split(/[,+]/).map(&:strip)
         scope = Scope.try_deserialize(name)
-        if scope.nil? || (rest - %w[stress tz chaos unordered pair travel]).any?
-          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos, ,unordered, ,pair or ,travel"
+        if scope.nil? || (rest - %w[stress tz chaos unordered pair travel cold]).any?
+          raise ArgumentError, "unknown condition #{text.inspect}; want alone or file, optionally with ,stress, ,tz, ,chaos, ,unordered, ,pair, ,travel or ,cold"
         end
+        raise ArgumentError, "condition #{text.inspect}: cold runs the test alone" if rest.include?("cold") && scope != Scope::Alone
 
         new(scope: scope, stress: rest.include?("stress"), tz: rest.include?("tz"), chaos: rest.include?("chaos"),
-            unordered: rest.include?("unordered"), pair: rest.include?("pair"), travel: rest.include?("travel"))
+            unordered: rest.include?("unordered"), pair: rest.include?("pair"), travel: rest.include?("travel"), cold: rest.include?("cold"))
       end
     end
 
@@ -111,6 +119,7 @@ module Flakegate
       prop :tallies, T::Array[Tally], default: [] # runs per condition, in the order first run
       prop :first_failure, T.nilable(T::Array[String]) # the failure message from its first failed run
       prop :repro, String, default: "" # a command that replays the first failed run
+      prop :cold_repro, String, default: "" # the framework's own command, from a failed cold run; see Condition#cold
       prop :err, String, default: "" # why flakegate could not finish checking this test; empty if it did
       # seconds the runs took inside the test process, without loading it; for
       # a test run with its file, this includes the rest of the file's tests.
@@ -210,6 +219,7 @@ module Flakegate
           self.first_failure = other.first_failure
           self.repro = other.repro
         end
+        self.cold_repro = other.cold_repro if cold_repro.empty?
         other.tallies.each do |t|
           mine = tallies.find { |m| m.condition == t.condition }
           if mine
@@ -322,7 +332,10 @@ module Flakegate
       end
     end
 
-    # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
+    # STOP_AFTER_FAILS ends a test that has failed this many times and never
+    # passed, twice under one condition: it is failing, not flaky. Failing
+    # once under each condition is not enough: each condition's first round
+    # is a new process's first run, where a first-use failure shows.
     STOP_AFTER_FAILS = 3
     # MIN_RUNS_PER_CONDITION is how many runs each condition gets before a flaky
     # test stops, so the report can say which conditions it fails under.
@@ -330,6 +343,9 @@ module Flakegate
     # PROBE_RUNS caps the runs of a probe condition (Condition#probe), whose
     # time goes to the others once it has them.
     PROBE_RUNS = 30
+    # COLD_RUNS caps the runs of the cold condition: each starts and loads
+    # the app anew, and a test that fails when it runs first fails every time.
+    COLD_RUNS = 3
     # DIAGNOSE_RUNS_PER_CONDITION is how many runs each condition gets before
     # a flaky test whose cause is still unknown stops: a rare failure needs
     # more runs before one condition stands out.
@@ -391,11 +407,12 @@ module Flakegate
         command["travel"] = travel_moments if cond.travel
         # Run with its file or with other tests, a thread left running could be
         # any test's, so leaks are checked only for one test run alone.
-        alone = cond.scope == Scope::Alone && opts.tests.size == 1
+        # A cold run is the test and nothing else: checks around it would warm what it uses.
+        alone = cond.scope == Scope::Alone && opts.tests.size == 1 && !cond.cold
         command["leaks"] = true if opts.leaks && alone
         command["state"] = true if opts.state && alone # likewise for state left changed
         command["network"] = true if opts.network && alone
-        command["trace"] = true if opts.trace
+        command["trace"] = true if opts.trace && !cond.cold
         command["tz"] = other_date_zone if cond.tz
         command["chaos"] = true if cond.chaos
         command["unordered"] = true if cond.unordered
@@ -421,6 +438,7 @@ module Flakegate
               r.first_failure = failure_lines(Array(ev["output"]).map(&:to_s), MAX_FAILURE_LINES)
               r.repro = repro(opts, r, ev["seed"]&.to_s)
             end
+            r.cold_repro = repro(opts, r, nil) if cond.cold && r.cold_repro.empty?
           end
         end
 
@@ -682,7 +700,12 @@ module Flakegate
       def run_for(total, t, share, b, conditions, cancel, gate = Gate.new)
         n = conditions.size
         cap_per = [b.max_runs / n, 1].max # runs allowed per condition, so the total stays within max_runs
-        caps = conditions.map { |c| c.probe ? [PROBE_RUNS, cap_per].min : cap_per }
+        caps = conditions.map do |c|
+          if c.cold then [COLD_RUNS, cap_per].min
+          elsif c.probe then [PROBE_RUNS, cap_per].min
+          else cap_per
+          end
+        end
         per_run = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds per run under each condition; 0 = not yet
         overhead = T.let(Array.new(n, 0.0), T::Array[Float]) # measured seconds to start the test process and load the tests
         runs = T.let(Array.new(n, 0), T::Array[Integer])
@@ -704,6 +727,7 @@ module Flakegate
           if T.must(per_run[ci]).positive?
             count = [1, ((round_budget - T.must(overhead[ci])) / T.must(per_run[ci])).to_i].max
           end
+          count = 1 if conditions[ci]&.cold # each run starts the app anew, so a round of one keeps the budget honest
           count = [count, T.must(caps[ci]) - T.must(runs[ci])].min
           if count < 1
             break if all_at(runs, caps, cap_per)
@@ -733,8 +757,8 @@ module Flakegate
 
           if total.status == "skipped"
             break # it skips itself here, e.g. needs an env var; rerunning shows nothing
-          elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero?
-            break
+          elsif total.fails >= STOP_AFTER_FAILS && total.passes.zero? && total.tallies.any? { |x| !x.condition.cold && x.fails >= 2 }
+            break # failing: and not only on each process's first run, which every condition's first round is
           elsif total.status == "flaky" && all_at(runs, caps, MIN_RUNS_PER_CONDITION) && Diagnose.explain(total)&.cause != "unknown"
             break # flaky, every condition has had enough runs to compare, and the cause stands out
           elsif total.status == "flaky" && all_at(runs, caps, DIAGNOSE_RUNS_PER_CONDITION)
@@ -767,15 +791,20 @@ module Flakegate
                cancel: T.nilable(Cancel), gate: Gate).void
       end
       def localize(total, t, seconds, b, conditions, per_run, cancel, gate = Gate.new)
-        ci = conditions.each_index.max_by do |i|
+        # Not cold: tracing needs many runs in one process, and a cold failure says where it differs already.
+        ci = conditions.each_index.reject { |i| conditions[i]&.cold }.max_by do |i|
           tally = total.tallies.find { |x| x.condition == conditions[i] }
           tally ? tally.fails.to_f / [tally.passes + tally.fails, 1].max : 0.0
         end
-        cond = T.must(conditions[T.must(ci)])
-        tally = T.must(total.tallies.find { |x| x.condition == cond })
+        return if ci.nil?
+
+        cond = T.must(conditions[ci])
+        tally = total.tallies.find { |x| x.condition == cond }
+        return if tally.nil? || tally.fails.zero?
+
         rate = tally.fails.to_f / (tally.passes + tally.fails)
         count = [(TRACE_FAILS / rate).ceil, 10].max
-        affordable = (seconds / [TRACE_SLOWDOWN * T.must(per_run[T.must(ci)]), 1e-6].max).to_i
+        affordable = (seconds / [TRACE_SLOWDOWN * T.must(per_run[ci]), 1e-6].max).to_i
         count = [count, affordable, MAX_TRACE_RUNS].min # past max_runs: these runs are for the diagnosis
         return if count < 4
 
@@ -801,7 +830,7 @@ module Flakegate
       def replay(total, t, b, conditions, cancel, gate)
         # A timing or scheduling failure seldom fails every replay; the seed's does.
         cond = conditions.find do |c|
-          next false unless c.scope == Scope::Alone && !c.pair && total.fail_seeds.key?(c.to_s)
+          next false unless c.scope == Scope::Alone && !c.pair && !c.cold && total.fail_seeds.key?(c.to_s)
 
           tally = total.tallies.find { |x| x.condition == c }
           tally && tally.fails * 2 < tally.passes + tally.fails
@@ -862,6 +891,8 @@ module Flakegate
       # call alone.
       sig { params(opts: Options, command: T::Hash[String, T.untyped]).returns(Output) }
       def call(opts, command)
+        return call_cold(opts, command) if opts.condition.cold && command["op"] == "run"
+
         pool = opts.workers || Workers.new(preload: false) # one process anyway, so nothing to share
         begin
           w = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby, cancel: opts.cancel)
@@ -901,6 +932,34 @@ module Flakegate
         Output.new(events: events, ok: ok, status: first.ok ? second.status : first.status, message: message)
       end
 
+      # call_cold runs command's count runs each in a new process started for
+      # it alone, never forked from a preloader, with the run's own seed, and
+      # returns their events as one call's.
+      sig { params(opts: Options, command: T::Hash[String, T.untyped]).returns(Output) }
+      def call_cold(opts, command)
+        cmd = [*(opts.ruby || ruby_command(opts.dir)), T.must(DRIVERS[framework(opts.file)]),
+               JSON.generate("file" => opts.file, "scope" => Scope::Alone.serialize)]
+        events = T.let([], T::Array[T::Hash[String, T.untyped]])
+        timeout = opts.timeout
+        deadline = timeout ? now + timeout : nil
+        command.fetch("count").times do |i|
+          left = deadline && (deadline - now)
+          break if left && left <= 0 && i.positive?
+
+          w = Worker.spawn(cmd, opts.dir)
+          begin
+            reply = w.call(command.merge("count" => 1, "seed" => (command.fetch("seed") + i) % 0xFFFF), timeout: left, cancel: opts.cancel)
+            events.concat(reply.events.reject { |ev| ev["event"] == "done" })
+            unless reply.ok
+              return Output.new(events: events, ok: false, status: reply.status, message: w.message(reply.events))
+            end
+          ensure
+            w.close
+          end
+        end
+        Output.new(events: events, ok: true, status: "", message: "")
+      end
+
       # why_missing explains why tests were not found, from the driver's notes.
       sig { params(events: T::Array[T::Hash[String, T.untyped]], tests: T::Array[String]).returns(String) }
       def why_missing(events, tests)
@@ -916,7 +975,14 @@ module Flakegate
       def repro(opts, r, seed)
         cond = opts.condition
         bundle = File.exist?(File.join(opts.dir, "Gemfile")) ? "bundle exec " : ""
-        parts = if cond.scope == Scope::WithFile
+        parts = if cond.cold
+                  # The framework's own command is a cold run: the test first and alone in a new process.
+                  if framework(opts.file) == :rspec
+                    ["#{bundle}rspec #{r.location}"]
+                  else
+                    ["#{bundle}ruby -Itest #{opts.file}", "--name '/#{Regexp.escape(r.name.split("#").last.to_s.split(" and ").first.to_s)}\\z/'"]
+                  end
+                elsif cond.scope == Scope::WithFile
                   if framework(opts.file) == :rspec
                     ["#{bundle}rspec #{opts.file}", "--seed #{seed}"]
                   else

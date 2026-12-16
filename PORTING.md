@@ -141,6 +141,17 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   `"same_seed"`, `-seed`) and sets `Result#seed_replay`, from which
   `diagnose` names "randomness". Go tests rarely draw from a seeded global
   source, but `-test.shuffle`'s seed could be replayed the same way.
+- **Cold condition (Ruby only).** `Condition#cold` (`alone,cold`, `-cold`)
+  runs each run in a new process, never forked from the preloader and with
+  no leak, state, network or trace checks (`Runner.call_cold`), capped at
+  `COLD_RUNS`. `diagnose` names "first use in a process" when it fails more
+  than warm runs alone, ahead of the failure's words (a count off by one
+  reads like test order), and `Format.repro` then gives the framework's own
+  command (`Result#cold_repro`). `STOP_AFTER_FAILS` needs two failures under
+  one warm condition, since each condition's first round is a new process's
+  first run. Go's test binaries start fresh every `go test` call, so a Go
+  test is never warm across calls; `-count` reruns in one process are,
+  though, and a Go version could compare its first run with the rest.
 - **Files left open and failure clusters (Ruby only).** The leak check
   also compares open IOs (`Driver.open_ios`, after `GC.start`) and sets
   `Result#files_left` when about one or more per run stay open.
