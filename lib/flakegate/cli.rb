@@ -134,6 +134,16 @@ module Flakegate
 
         workers = Runner::Workers.new(preload: fs.bool("preload"))
         start = Runner.now
+        # A test flakegate picked but cannot find (defined conditionally, left
+        # out by a filter) is skipped with a warning, not allowed to stop the
+        # others; a name given with -test is checked strictly, so a typo fails fast.
+        not_found = T.let([], T::Array[String])
+        on_missing = if names.empty?
+                       lambda do |location, why|
+                         not_found << location
+                         stderr.puts "flakegate: skipping #{location}: #{why}"
+                       end
+                     end
         stopped = T.let(nil, T.nilable(String))
         begin
           if count.positive?
@@ -143,7 +153,7 @@ module Flakegate
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
               total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair, fs.bool("travel")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"), network: fs.bool("network"),
-              parallel: [fs.int("parallel"), 1].max
+              parallel: [fs.int("parallel"), 1].max, on_missing: on_missing
             ), cancel: cancel)
             if fs.bool("order") && stopped.nil?
               begin
@@ -189,6 +199,7 @@ module Flakegate
         md.results = results
         md.elapsed = Runner.now - start
         stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
+        stdout.puts "#{Format.plural(not_found.size, "affected test")} skipped: not found in #{not_found.size == 1 ? "its file" : "their files"}" if not_found.any?
         if stopped # stopped early, e.g. interrupted: the results above are partial
           md.stopped = "stopped early after #{results.size} of #{Format.plural(targets.size, "test")}: #{stopped}"
           stderr.puts "flakegate: #{md.stopped}"

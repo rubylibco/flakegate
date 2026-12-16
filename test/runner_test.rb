@@ -536,6 +536,40 @@ class RunnerTest < Minitest::Test
     assert_operator Runner.now - start, :<, 30
   end
 
+  # With on_missing, a test not in its file is skipped and reported to it,
+  # and the others run; a file that does not load gives its tests an error.
+  def test_run_budget_skips_missing_tests
+    skipped = []
+    results, stopped = Runner.run_budget(
+      [Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_does_not_exist"),
+       Runner::Target.new(dir: ROOT, file: FLAKY, test: "test_stable"),
+       Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/flaky/no_such_test.rb", test: "3")],
+      Runner::Budget.new(total: 3.0, max_runs: 20, on_missing: ->(location, why) { skipped << [location, why] })
+    )
+    assert_nil stopped
+    assert_equal [["#{FLAKY}:test_does_not_exist", "no test there"]], skipped
+    assert_equal [["test_stable", "stable"], ["3", "error"]], results.map { |r| [r.test, r.status] }
+    assert_operator T.must(results.first).runs, :>=, 1
+  end
+
+  # The RSpec driver finds examples by line, id and description from one
+  # dry run of the file, and still finds a group's line, as rspec FILE:LINE does.
+  def test_missing_rspec_lookups
+    names = {}
+    whys = {}
+    workers = Runner::Workers.new
+    missing = Runner.missing(ROOT, FLAKY_SPEC, ["7", "[1:2]", "Flaky with shared state reads empty", "36", "20", "Flaky nothing"],
+                             names: names, whys: whys, workers: workers)
+    assert_equal ["20", "Flaky nothing"], missing
+    assert_equal "Flaky waits for a worker", names["7"]
+    assert_equal "Flaky is stable", names["[1:2]"]
+    assert_equal "Flaky with shared state reads empty", names["Flaky with shared state reads empty"]
+    assert_match "Loop handles a and 2 more", names["36"]
+    assert_match "names 2 examples", whys["20"] # a group's line, which rspec FILE:LINE takes as both its examples
+  ensure
+    workers&.close
+  end
+
   # A test that cannot be run is reported as an error, and the tests after it still run.
   def test_run_budget_keeps_going_after_error
     results, stopped = Runner.run_budget(
