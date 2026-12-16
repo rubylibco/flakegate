@@ -24,6 +24,9 @@ module Flakegate
     LOCAL_FILES = T.let([".bundle", "vendor/bundle", "config/database.yml", "config/master.key", "config/credentials",
                          ".env", ".env.test", ".env.test.local"].freeze, T::Array[String])
 
+    # BASE_RUNS_FACTOR is how many times the branch's runs a test gets on base, at most.
+    BASE_RUNS_FACTOR = 3
+
     # Worktree is a checkout of the base commit, next to the branch's.
     class Worktree
       extend T::Sig
@@ -121,7 +124,9 @@ module Flakegate
 
         results, stopped = Runner.run_budget(
           [Runner::Target.new(dir: dir, file: r.file, test: test)],
-          Runner::Budget.new(total: share, max_runs: [r.runs, 1].max, conditions: r.tallies.map(&:condition), ruby: ruby, workers: workers),
+          # Up to three times the branch's runs: a rare failure needs more runs on base to tell the two apart.
+          Runner::Budget.new(total: share, max_runs: [BASE_RUNS_FACTOR * r.runs, 1].max, conditions: r.tallies.map(&:condition), ruby: ruby,
+                             workers: workers),
           cancel: cancel
         )
         base = results.first || Runner::Result.new(file: r.file, test: test)
@@ -151,6 +156,10 @@ module Flakegate
         NotOnBase = new # it never failed on base in as many runs
         Worse = new # it fails on base too, but clearly less often
         Already = new # it fails on base about as often: the branch did not cause it
+        # It never failed on base, but failed too rarely on the branch for that
+        # to show a difference (1 failure in 300 runs against 0 in 900 is
+        # chance as often as not): nothing shows the branch caused it.
+        Inconclusive = new
         Unchecked = new # it could not be run on base, e.g. base does not load
       end
     end
@@ -165,10 +174,11 @@ module Flakegate
       const :err, String, default: "" # why it could not be checked, for Unchecked
 
       # blames reports whether the branch is to blame for the failures: every
-      # outcome except Already. A test that could not be checked on base is
-      # blamed, since nothing shows the failures came from before the branch.
+      # outcome except Already and Inconclusive. A test that could not be
+      # checked on base is blamed, since nothing shows the failures came from
+      # before the branch.
       sig { returns(T::Boolean) }
-      def blames = kind != Kind::Already
+      def blames = kind != Kind::Already && kind != Kind::Inconclusive
 
       # to_s says what base shows, e.g. "never failed on base abc1234 (0/200)".
       sig { returns(String) }
@@ -179,6 +189,7 @@ module Flakegate
         when Kind::NotOnBase then "never failed on base #{commit} (#{runs})"
         when Kind::Worse then "fails more than on base #{commit} (#{runs})"
         when Kind::Already then "fails as often on base #{commit} (#{runs}), so not caused by this change"
+        when Kind::Inconclusive then "never failed on base #{commit} (#{runs}), but fails too rarely here to tell it from chance, so not blamed"
         else "could not check it on base #{commit}: #{err.lines.first.to_s.strip}"
         end
       end
@@ -187,14 +198,19 @@ module Flakegate
     class << self
       extend T::Sig
 
-      # judge compares a test's runs on the branch with its runs on base.
+      # judge compares a test's runs on the branch with its runs on base. The
+      # branch is blamed only when it fails clearly more (Diagnose.worse):
+      # never failing on base says little when the branch failed once or
+      # twice in hundreds of runs, and a gate that blames on chance teaches
+      # people to ignore it.
       sig { params(branch: Runner::Result, base: Runner::Result).returns(Kind) }
       def judge(branch, base)
-        return Kind::NotOnBase if base.fails.zero?
-
         a = Diagnose::Count.new(passes: branch.passes, fails: branch.fails)
         b = Diagnose::Count.new(passes: base.passes, fails: base.fails)
-        Diagnose.worse(a, b) ? Kind::Worse : Kind::Already
+        worse = Diagnose.worse(a, b)
+        if base.fails.zero? then worse ? Kind::NotOnBase : Kind::Inconclusive
+        else worse ? Kind::Worse : Kind::Already
+        end
       end
     end
   end
