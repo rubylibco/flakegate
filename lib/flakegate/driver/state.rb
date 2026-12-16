@@ -131,7 +131,11 @@ module Flakegate
           safe { m.class_variables(false) }.to_a.each do |v|
             s["#{name}.#{v}"] = value(safe { m.class_variable_get(v) }, true)
           end
-          safe { m.instance_variables }.to_a.each do |v|
+          ivars = safe { m.instance_variables }.to_a
+          texts = ivars.empty? ? [] : app_sources(m, name)
+          ivars.each do |v|
+            next unless own_ivar?(texts, v)
+
             s["#{name}.#{v}"] = value(safe { m.instance_variable_get(v) }, true)
           end
           safe { m.constants(false) }.to_a.each do |c|
@@ -185,6 +189,33 @@ module Flakegate
           when String then v.dup
           else v.__id__
           end
+        end
+
+        # own_ivar? reports whether a class-level instance variable is the
+        # app's: its name appears in texts, the source of its module and of
+        # the app's modules that one includes or extends (app_sources).
+        # Frameworks set their own on the app's classes as they warm up
+        # (ActiveRecord's @schema_loaded, @primary_key,
+        # @attribute_methods_generated, @base_class on each model), and those
+        # are not state a test left behind.
+        def own_ivar?(texts, ivar)
+          word = /\b#{Regexp.escape(ivar.to_s.delete_prefix("@"))}\b/
+          texts.any? { |t| word.match?(t) }
+        end
+
+        # app_sources are the texts of the app's files that define m (named
+        # name) and the modules in its ancestry and its singleton class's.
+        def app_sources(m, name)
+          name_of = Module.instance_method(:name)
+          names = [name] + (safe { m.ancestors + m.singleton_class.ancestors } || []).map { |a| safe { name_of.bind(a).call } }
+          names.compact.uniq.map do |n|
+            loc = source_of(n)
+            source_text(loc[0]) if app_file?(loc)
+          end.compact
+        end
+
+        def source_text(path)
+          (@source_text ||= {})[path] ||= (safe { File.read(path) } || "")
         end
 
         # source_of is the file and line a constant was first defined at, or nil.

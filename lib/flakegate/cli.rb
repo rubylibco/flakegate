@@ -34,6 +34,8 @@ module Flakegate
       def run(args, stdout, stderr, cancel: Cancel.new)
         return run_stress(T.must(args[1..]), stdout, stderr) if args.first == "stress"
 
+        start = Runner.now # -budget counts from here: finding tests and loading the app are part of it
+
         fs = Flags.new("flakegate", stderr)
         fs.define("base", :string, "main", "git ref to compare against; tests affected since its merge base are rerun")
         fs.define("file", :string, "", "test file the -test names are in, e.g. spec/orders_spec.rb (with -test)")
@@ -100,6 +102,7 @@ module Flakegate
         markdown = fs.string("markdown")
 
         targets = T.let([], T::Array[Runner::Target])
+        spent = T.let({}, T::Hash[String, Float]) # where the time went, for when it runs over
         if names.empty?
           begin
             found = Changes.find(".", base, cancel: cancel)
@@ -107,6 +110,7 @@ module Flakegate
             stderr.puts "flakegate: #{e.message}"
             return 2
           end
+          spent["finding affected tests"] = Runner.now - start
           if found.empty?
             stdout.puts "no affected tests since #{base}"
             return write_markdown(markdown, md, stderr) ? 0 : 2
@@ -133,28 +137,36 @@ module Flakegate
         end
 
         workers = Runner::Workers.new(preload: fs.bool("preload"))
-        start = Runner.now
         stopped = T.let(nil, T.nilable(String))
         begin
           if count.positive?
             results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"), fs.bool("state"), fs.int("seed"))
           else
-            rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
+            # What finding the tests left of the budget, but at least a quarter of it, so some reruns happen.
+            left = [budget - (Runner.now - start), budget / 4].max
+            rerun_budget = fs.bool("order") ? left * 3 / 4 : left
+            reruns_start = Runner.now
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
               total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair, fs.bool("travel")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"), network: fs.bool("network"),
               parallel: [fs.int("parallel"), 1].max
             ), cancel: cancel)
-            if fs.bool("order") && stopped.nil?
+            spent["rerunning tests"] = Runner.now - reruns_start
+            order_left = budget - (Runner.now - start)
+            if fs.bool("order") && stopped.nil? && order_left.positive?
+              order_start = Runner.now
               begin
-                md.order = find_order_deps(targets, results, budget - rerun_budget, workers, ruby, cancel)
+                md.order = find_order_deps(targets, results, order_left, workers, ruby, cancel)
               rescue Cancelled => e
                 stopped = e.message
               end
+              spent["looking for test order dependencies"] = Runner.now - order_start
             end
           end
           if fs.bool("base-check") && !md.base.empty? && stopped.nil?
+            base_start = Runner.now
             stopped = check_base(stdout, base, results, budget, workers, ruby, cancel, md.on_base)
+            spent["checking failing tests on base"] = Runner.now - base_start if md.on_base.any?
           end
         rescue Runner::Error, Cancelled => e
           stderr.puts "flakegate: #{e.message}"
@@ -189,6 +201,13 @@ module Flakegate
         md.results = results
         md.elapsed = Runner.now - start
         stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
+        unrun = results.count { |r| r.status == "not run" }
+        stdout.puts "#{Format.plural(unrun, "test")} not run: the budget ran out first; a larger -budget would check them" if unrun.positive?
+        # The base check is documented to spend up to -budget more, so it does not count as running over.
+        if count.zero? && md.elapsed - spent.fetch("checking failing tests on base", 0.0) > (budget * 1.2) + 5
+          spent["loading the app (once)"] = workers.boot_seconds if workers.boot_seconds >= 1
+          stdout.puts over_budget(budget, md.elapsed, spent, results)
+        end
         if stopped # stopped early, e.g. interrupted: the results above are partial
           md.stopped = "stopped early after #{results.size} of #{Format.plural(targets.size, "test")}: #{stopped}"
           stderr.puts "flakegate: #{md.stopped}"
@@ -255,6 +274,19 @@ module Flakegate
       end
 
       private
+
+      # over_budget explains a run that took well over its budget: what took
+      # the time, and the test that took the most.
+      sig { params(budget: Float, elapsed: Float, spent: T::Hash[String, Float], results: T::Array[Runner::Result]).returns(String) }
+      def over_budget(budget, elapsed, spent, results)
+        parts = spent.select { |_, s| s >= 1 }.sort_by { |_, s| -s }.map { |what, s| "#{what} #{Format.duration(s.round)}" }
+        slowest = results.max_by(&:wall)
+        if slowest && slowest.wall >= 1
+          per = slowest.runs.positive? ? ", #{Format.duration((slowest.wall / slowest.runs).round(1))} a run with starting and checks" : ""
+          parts << "the slowest test, #{slowest.location}, took #{Format.duration(slowest.wall.round)} for #{Format.plural(slowest.runs, "run")}#{per}"
+        end
+        "took #{Format.duration(elapsed.round)} for a #{Format.duration(budget)} budget: #{parts.join("; ")}"
+      end
 
       # write_markdown writes the Markdown report to path, if one was given.
       sig { params(path: String, md: MdReport, stderr: T.any(IO, StringIO)).returns(T::Boolean) }

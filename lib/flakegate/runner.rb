@@ -139,6 +139,12 @@ module Flakegate
       prop :fail_seeds, T::Hash[String, Integer], default: {}
       # A failed run's seed replayed: [seed, failed runs, runs], or nil if not replayed.
       prop :seed_replay, T.nilable([Integer, Integer, Integer])
+      # Wall-clock seconds flakegate spent on the test: its runs, starting and
+      # loading its processes, and the checks around them.
+      prop :wall, Float, default: 0.0
+      # Conditions it was not run under, or stopped early under, and why,
+      # e.g. "file: one run took longer than its share of the budget (12.0s)".
+      prop :notes, T::Array[String], default: []
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -154,11 +160,13 @@ module Flakegate
 
       # status is "stable" (never failed), "flaky" (failed sometimes), "failing"
       # (failed every run), "skipped" (skipped itself every run, so it was not
-      # checked) or "error" (flakegate could not finish running it; see err).
+      # checked), "not run" (the budget ran out before its turn) or "error"
+      # (flakegate could not finish running it; see err).
       sig { returns(String) }
       def status
         if !err.empty? then "error"
         elsif runs.zero? && skips.positive? then "skipped"
+        elsif runs.zero? then "not run"
         elsif fails.zero? then "stable"
         elsif passes.zero? then "failing"
         else "flaky"
@@ -206,6 +214,8 @@ module Flakegate
         self.network = (network + other.network).uniq
         self.fail_seeds = other.fail_seeds.merge(fail_seeds)
         self.seed_replay ||= other.seed_replay
+        self.wall += other.wall
+        self.notes = (notes + other.notes).uniq
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -243,6 +253,8 @@ module Flakegate
 
     # Error is a failure to run tests, as opposed to tests that failed.
     class Error < StandardError; end
+    # TimedOut is a call that ran out of time before any test finished a run.
+    class TimedOut < Error; end
 
     # Target is one test in one file.
     class Target < T::Struct
@@ -321,6 +333,11 @@ module Flakegate
         end
       end
     end
+
+    # ROUND_GRACE is how many seconds past its share a round may run before it
+    # is stopped, at least: enough to start the test process and load the
+    # test file the first time.
+    ROUND_GRACE = 30.0
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never passed: it is failing, not flaky.
     STOP_AFTER_FAILS = 3
@@ -450,6 +467,8 @@ module Flakegate
         end
         missing = results.select { |r| r.runs.zero? && r.skips.zero? }
         if missing.size == results.size && !out.ok
+          raise TimedOut, "#{opts.file}: #{out.status} before a run finished" if out.status.start_with?("timed out")
+
           raise Error, "#{opts.file} failed before running any test: #{out.status}\n#{out.message}".strip
         end
         unless missing.empty?
@@ -595,8 +614,9 @@ module Flakegate
         raise Error, "max runs must be at least 1, got #{budget.max_runs}" if budget.max_runs < 1
 
         conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
-        names = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers)
+        # Listing loads the app and the test files, which is part of the budget.
         deadline = now + budget.total
+        names = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers)
         lanes = [budget.parallel, 1].max
         gate = Gate.new
         lock = Mutex.new
@@ -612,6 +632,12 @@ module Flakegate
             break unless group
 
             group.each do |t, i|
+              # Past the deadline, a test is not started: one round each of
+              # thousands would run for hours. It is reported as not run.
+              if now >= deadline
+                results[i] = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
+                next
+              end
               # Its weight's part of the time left, times the lanes that share it.
               share = lock.synchronize do
                 part = (deadline - now) * t.weight / weight_left * [lanes, targets_left].min
@@ -697,7 +723,16 @@ module Flakegate
           end
           left = share - (now - start)
           one = T.must(per_run[ci]) + T.must(overhead[ci]) # time for a round of one run
-          break if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
+          break if round.positive? && left <= 0
+          if T.must(per_run[ci]).positive? && left < one && T.must(runs[ci]) < T.must(caps[ci])
+            # Too slow for what is left, but a cheaper condition may still fit:
+            # stop this one, not the test.
+            caps[ci] = T.must(runs[ci])
+            break if all_at(runs, caps, cap_per)
+
+            round += 1
+            next
+          end
 
           round += 1
           count = 1 # first run under a condition measures it, and how long loading takes
@@ -712,15 +747,31 @@ module Flakegate
           end
 
           cond = T.must(conditions[ci])
-          rs, took = through(gate, cond) do
-            round_start = now
-            [run(Options.new(
-              dir: t.dir, file: t.file, tests: [t.test], count: count,
-              condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
-              leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
-              state: b.state && total.state_left.empty?, network: b.network,
-              timeout: [2 * share, 60.0].max # a hung test should not run forever
-            )), now - round_start]
+          round_start = now
+          begin
+            rs, took = through(gate, cond) do
+              round_start = now # after any wait at the gate
+              [run(Options.new(
+                dir: t.dir, file: t.file, tests: [t.test], count: count,
+                condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
+                leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
+                state: b.state && total.state_left.empty?, network: b.network,
+                # What is left of the share, with time to load the test the
+                # first time: a slow or hung round must not run far past it.
+                timeout: [left, 0.0].max + [ROUND_GRACE, 2 * one].max
+              )), now - round_start]
+            end
+          rescue TimedOut => e
+            total.wall += now - round_start
+            # Its runs under other conditions still count; with none, it could not be checked.
+            raise Error, "#{e.message}: a single run takes longer than its #{Format.duration(share.round(1))} share of the budget; " \
+                         "give it a larger -budget, or run it with -count" if total.runs.zero? && total.skips.zero?
+
+            total.notes << "#{cond}: stopped, a round took longer than its share of the budget"
+            caps[ci] = T.must(runs[ci])
+            break if all_at(runs, caps, cap_per)
+
+            next
           end
           # On cancel run raises Cancelled, dropping this round: the test killed
           # mid-run may show as a failure it never had.
@@ -730,6 +781,7 @@ module Flakegate
           overhead[ci] = took - inside
           runs[ci] = T.must(runs[ci]) + count
           total.add(r)
+          total.wall += took
 
           if total.status == "skipped"
             break # it skips itself here, e.g. needs an env var; rerunning shows nothing
