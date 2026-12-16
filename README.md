@@ -153,8 +153,8 @@ Only pairs that involve an affected test are reported, so a pull request is
 not blamed for problems it doesn't touch. They make the run exit with 1.
 
 When a test fails, flakegate checks out the commit your branch started from
-in a temporary git worktree and reruns the test there, up to as many times
-and under the same conditions. This takes up to the budget again, and only
+in a temporary git worktree and reruns the test there, up to three times as
+many times and under the same conditions. This takes up to the budget again, and only
 when a test failed. The test is found there by its name, since its line may
 have moved. Each failing test then says what the base branch shows:
 
@@ -163,9 +163,11 @@ spec/models/order_spec.rb:12  Order totals  4/1000 failed  flaky  fails about 0.
 spec/models/refund_spec.rb:8  Refund works  9/1000 failed  flaky  fails about 0.90% of runs; fails as often on base 3f2a9c1 (8/1000), so not caused by this change
 ```
 
-A test is blamed on your branch if it is new, never failed on base, or fails
-clearly more often than on base (at least twice as often, and unlikely to be
-chance). If the base commit can't be checked, for example because its gems
+A test is blamed on your branch if it is new, or fails clearly more often
+than on base (at least twice as often, and unlikely to be chance), including
+when it never failed there. A failure too rare to tell from chance (once in
+300 runs, against none in 900 on base) is reported but not blamed: "never
+failed on base, but fails too rarely here to tell it from chance". If the base commit can't be checked, for example because its gems
 aren't installed, the failure is blamed too. Files git ignores but your tests
 need (`.bundle`, `vendor/bundle`, `config/database.yml`, `config/master.key`,
 `config/credentials`, `.env.test`) are linked into the worktree from your

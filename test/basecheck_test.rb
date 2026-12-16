@@ -13,6 +13,10 @@ class BaseCheckTest < Minitest::Test
   def test_judge
     [
       ["never failed on base", res(990, 10), res(1000, 0), BaseCheck::Kind::NotOnBase],
+      ["once in 300 against none in 900 is chance", res(299, 1), res(900, 0), BaseCheck::Kind::Inconclusive],
+      ["twice in 300 against none in 300 is chance", res(298, 2), res(300, 0), BaseCheck::Kind::Inconclusive],
+      ["three in 300 against none in 900 is not", res(297, 3), res(900, 0), BaseCheck::Kind::NotOnBase],
+      ["failing every run, never on base", res(0, 3), res(9, 0), BaseCheck::Kind::NotOnBase],
       ["same rate on base", res(990, 10), res(988, 12), BaseCheck::Kind::Already],
       ["fails every run on both", res(0, 3), res(0, 3), BaseCheck::Kind::Already],
       ["much worse than base", res(500, 500), res(990, 10), BaseCheck::Kind::Worse],
@@ -24,7 +28,7 @@ class BaseCheckTest < Minitest::Test
 
   def test_outcome_blames
     { BaseCheck::Kind::NewTest => true, BaseCheck::Kind::NotOnBase => true, BaseCheck::Kind::Worse => true,
-      BaseCheck::Kind::Already => false, BaseCheck::Kind::Unchecked => true }.each do |kind, want|
+      BaseCheck::Kind::Already => false, BaseCheck::Kind::Inconclusive => false, BaseCheck::Kind::Unchecked => true }.each do |kind, want|
       assert_equal want, BaseCheck::Outcome.new(kind: kind, commit: "abc1234").blames, kind.serialize
     end
   end
@@ -70,7 +74,7 @@ class BaseCheckTest < Minitest::Test
             assert_equal want, o.kind, "#{r.name}: #{o}"
           end
           o = wt.check(failing.call("test/a_test.rb", "ATest#test_old"), 20.0, workers: workers)
-          assert_includes o.to_s, "fails as often on base #{wt.commit} (3/3)"
+          assert_includes o.to_s, "fails as often on base #{wt.commit} (9/9)" # up to BASE_RUNS_FACTOR times the branch's runs
         ensure
           workers.close
           wt.close
