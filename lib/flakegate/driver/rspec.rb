@@ -56,15 +56,26 @@ class FlakegateRSpecAdapter
     @base_options = RSpec.configuration.instance_variable_get(:@preferred_options).dup
   end
 
+  # resolve looks test up in one dry run of the whole file, made once: a
+  # dry run per test reloads the file each time, which for hundreds of tests
+  # in a large file took most of half an hour. Only a line or id that names
+  # no single example there (a group's line, a line inside an example) costs
+  # a dry run of its own, as `rspec FILE:LINE` picks those.
   def resolve(test)
-    found = if test.match?(/\A\d+\z/) || test.start_with?("[")
-              where = test.start_with?("[") ? "#{@file}#{test}" : "#{@file}:#{test}"
-              rspec([where, "--dry-run"]).map(&:first).uniq(&:id)
+    found = if test.match?(/\A\d+\z/)
+              at = all_examples.select { |e| e.metadata[:line_number] == test.to_i }
+              at.empty? ? rspec(["#{@file}:#{test}", "--dry-run"]).map(&:first).uniq(&:id) : at
+            elsif test.start_with?("[")
+              at = all_examples.select { |e| "[#{e.metadata[:scoped_id]}]" == test }
+              at.empty? ? rspec(["#{@file}#{test}", "--dry-run"]).map(&:first).uniq(&:id) : at
             else # a full description, which stays the same when lines move
-              rspec([@file, "--dry-run"]).map(&:first).select { |e| e.full_description == test }.uniq(&:id)
+              all_examples.select { |e| e.full_description == test }
             end
     lines = found.map { |e| e.metadata[:line_number] }.uniq
-    return [nil, nil, "no example there"] if found.empty?
+    if found.empty?
+      why = test.match?(/\A\d+\z/) ? "no example on line #{test} (is it defined conditionally, or left out by a filter in .rspec or spec_helper?)" : "no example there"
+      return [nil, nil, why]
+    end
     if lines.size > 1
       return [nil, nil, "names #{found.size} examples; give the line of one: #{found.first(5).map(&:location).join(", ")}"]
     end
@@ -93,6 +104,11 @@ class FlakegateRSpecAdapter
   end
 
   private
+
+  # all_examples are the file's examples, from one dry run made on first use.
+  def all_examples
+    @all_examples ||= rspec([@file, "--dry-run"]).map(&:first).uniq(&:id)
+  end
 
   # rspec runs RSpec in this process with argv, as `rspec ARGV` would, and
   # returns the examples that finished with how. It exits if the files do not load.
