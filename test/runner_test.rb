@@ -97,6 +97,7 @@ class RunnerTest < Minitest::Test
       "test_sets_global" => ["$state_flag changed from false to true"],
       "test_freezes_time" => ["Time.now changed from the real time to frozen"],
       "test_memoizes" => [],
+      "test_warms_up" => [],
       "test_restores" => [],
     }
     want.each do |test, changes|
@@ -271,6 +272,37 @@ class RunnerTest < Minitest::Test
     assert_operator T.must(calm), :>, 2 * Runner::PROBE_RUNS
   ensure
     workers&.close
+  end
+
+  # A condition too slow for what is left of a share is stopped, and the
+  # time goes to the conditions that still fit, instead of ending the test.
+  def test_run_budget_drops_a_condition_too_slow_for_its_share
+    conds = [Runner::Condition.new, Runner::Condition.new(scope: Runner::Scope::WithFile)]
+    workers = Runner::Workers.new
+    start = Runner.now
+    results, = Runner.run_budget([Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/slow/slow_file_test.rb", test: "test_fast")],
+                                 Runner::Budget.new(total: 3.0, max_runs: 1000, conditions: conds, workers: workers))
+    alone, with_file = T.must(results.first).tallies.map { |t| t.passes + t.fails }
+    assert_operator T.must(alone), :>, 20
+    assert_includes 1..2, with_file
+    assert_operator Runner.now - start, :<, 6.0
+  ensure
+    workers&.close
+  end
+
+  # Once the budget is spent, the tests whose turn has not come are not
+  # started, and are reported as not run rather than as stable.
+  def test_run_budget_stops_at_the_deadline
+    file = "#{FIXTURES}/slow/slow_file_test.rb"
+    start = Runner.now
+    results, stopped = Runner.run_budget([Runner::Target.new(dir: ROOT, file: file, test: "test_slow"),
+                                          Runner::Target.new(dir: ROOT, file: file, test: "test_fast")],
+                                         Runner::Budget.new(total: 0.5, max_runs: 1000))
+    assert_nil stopped
+    assert_equal [%w[test_slow stable], ["test_fast", "not run"]], results.map { |r| [r.test, r.status] }
+    assert_match "budget ran out", Format.verdict(T.must(results.last))
+    assert_operator Runner.now - start, :<, 4.0
+    assert_operator T.must(results.first).wall, :>=, 1.2
   end
 
   # A thread left running is reported with where it waits and who started

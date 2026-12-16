@@ -101,7 +101,7 @@ Common options:
 | Option | What it does |
 | --- | --- |
 | `-base main` | Branch to compare against |
-| `-budget 2m` | How long to spend running tests |
+| `-budget 2m` | How long to spend, from start to report: finding tests and loading the app count too. Tests whose turn comes after it are reported as not run; if it still runs well over, it says what took the time |
 | `-leaks=false` | Don't report threads tests leave running |
 | `-state=false` | Don't report shared state tests leave changed |
 | `-trace=false` | Don't rerun flaky tests with line tracing |

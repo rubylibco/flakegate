@@ -5,6 +5,7 @@
 # by path.
 
 require "minitest"
+require_relative "framework"
 
 # StateSettings is class-level state, as an app's settings or caches are.
 class StateSettings
@@ -26,6 +27,10 @@ class StateSettings
 end
 
 $state_flag = false # rubocop:disable Style/GlobalVars
+
+# StateModel is a class the framework keeps its own state on.
+class StateModel; end
+StateFramework.cold(StateModel)
 
 class StateTest < Minitest::Test
   def test_sets_env
@@ -52,6 +57,12 @@ class StateTest < Minitest::Test
   def test_freezes_time
     t = Time.at(0)
     Time.define_singleton_method(:now) { t }
+  end
+
+  # test_warms_up leaves the framework's state on an app class changed,
+  # which is warm-up, not state the test leaked.
+  def test_warms_up
+    StateFramework.warm(StateModel)
   end
 
   # test_memoizes sets a cache on first use: not a change to report.
