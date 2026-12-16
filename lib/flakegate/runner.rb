@@ -266,6 +266,17 @@ module Flakegate
     # TimedOut is a call that ran out of time before any test finished a run.
     class TimedOut < Error; end
 
+    # Unavailable is raised when a condition cannot run in this project, e.g.
+    # pair without a second test database: its runs would show only that.
+    class Unavailable < Error; end
+
+    # NO_DATABASE matches the errors of a test database that is not there or
+    # has no schema, for a second copy that has its own (see Workers.copy_env).
+    NO_DATABASE = T.let(Regexp.union(
+                          /NoDatabaseError/, /database "[^"]*" does not exist/, /Unknown database/i,
+                          /no such table/i, /relation "[^"]*" does not exist/, /PendingMigrationError/, /Migrations are pending/
+                        ), Regexp)
+
     # Target is one test in one file.
     class Target < T::Struct
       extend T::Sig
@@ -836,6 +847,13 @@ module Flakegate
                 timeout: [left, 0.0].max + [ROUND_GRACE, 2 * one].max
               )), now - round_start]
             end
+          rescue Unavailable => e
+            total.wall += now - round_start
+            total.notes << e.message
+            caps[ci] = T.must(runs[ci])
+            break if all_at(runs, caps, cap_per)
+
+            next
           rescue TimedOut => e
             total.wall += now - round_start
             # Its runs under other conditions still count; with none, it could not be checked.
@@ -1019,6 +1037,10 @@ module Flakegate
       # of it with another seed, and returns both copies' events as one call's.
       sig { params(opts: Options, command: T::Hash[String, T.untyped], w: Worker, pool: Workers).returns(Output) }
       def call_pair(opts, command, w, pool)
+        if (why = pool.unavailable(opts.dir))
+          raise Unavailable, why
+        end
+
         twin = pool.get(opts.dir, opts.file, opts.condition.scope, opts.tests, opts.ruby, cancel: opts.cancel, copy: 1)
         other = command.merge("seed" => (command.fetch("seed") + 7919) % 0xFFFF)
         thread = Thread.new do
@@ -1027,12 +1049,33 @@ module Flakegate
         end
         first = w.call(command, timeout: opts.timeout, cancel: opts.cancel)
         second = T.let(thread.value, Worker::Reply)
+        no_database!(opts, pool, first, second, twin)
         ok = first.ok && second.ok
         # Each copy ends with its own timing, the time its runs took; the
         # copies ran at the same time, so one copy's is the call's.
         events = first.events + second.events.reject { |ev| ev["event"] == "timing" }
         message = ok ? "" : [(w.message(first.events) unless first.ok), (twin.message(second.events) unless second.ok)].compact.join("\n")
         Output.new(events: events, ok: ok, status: first.ok ? second.status : first.status, message: message)
+      end
+
+      # no_database! raises Unavailable, and remembers it for dir, when the
+      # second copy failed on a missing database and the first did not fail
+      # on one: the project has no test database for TEST_ENV_NUMBER=2.
+      sig { params(opts: Options, pool: Workers, first: Worker::Reply, second: Worker::Reply, twin: Worker).void }
+      def no_database!(opts, pool, first, second, twin)
+        text = lambda do |reply, worker|
+          fails = reply.events.select { |ev| ev["event"] == "fail" }.flat_map { |ev| Array(ev["output"]).map(&:to_s) }
+          [*fails, (worker.message(reply.events) unless reply.ok)].compact.join("\n")
+        end
+        two = text.call(second, twin)
+        return unless (m = NO_DATABASE.match(two))
+        return if NO_DATABASE.match?(text.call(first, twin))
+
+        env = Workers.copy_env(1)
+        why = "pair: not run, a second copy with TEST_ENV_NUMBER=#{env["TEST_ENV_NUMBER"]} has no test database (#{m[0]}); " \
+              "create it as parallel_tests does (rake parallel:create parallel:prepare) to check tests run in parallel"
+        pool.mark_unavailable(opts.dir, why)
+        raise Unavailable, why
       end
 
       # call_cold runs command's count runs each in a new process started for

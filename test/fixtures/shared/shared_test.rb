@@ -5,6 +5,7 @@
 
 require "minitest"
 require "socket"
+require "tmpdir"
 
 class SharedTest < Minitest::Test
   # test_fixed_port holds a fixed port for a moment: two copies collide.
@@ -23,6 +24,20 @@ class SharedTest < Minitest::Test
     server&.close
   end
 
+  # test_fixed_file writes and reads back a file with a fixed name: two
+  # copies overwrite each other's.
+  def test_fixed_file = round_trip(File.join(Dir.tmpdir, "flakegate-pair-fixed"))
+
+  # test_env_file names its file by TEST_ENV_NUMBER, as parallel_tests
+  # advises: each copy has its own.
+  def test_env_file = round_trip(File.join(Dir.tmpdir, "flakegate-pair-#{ENV.fetch("TEST_ENV_NUMBER", "")}"))
+
+  # test_needs_database stands in for a test of an app whose second test
+  # database was never created.
+  def test_needs_database
+    raise %(ActiveRecord::NoDatabaseError: database "app_test#{ENV["TEST_ENV_NUMBER"]}" does not exist) if ENV["TEST_ENV_NUMBER"].to_i >= 2
+  end
+
   # test_connects_out tries a host beyond this machine; it passes offline too.
   def test_connects_out
     TCPSocket.new("example.com", 80, connect_timeout: 0.3).close
@@ -36,5 +51,16 @@ class SharedTest < Minitest::Test
     TCPSocket.new("localhost", server.addr[1]).close
   ensure
     server&.close
+  end
+
+  private
+
+  def round_trip(path)
+    10.times do
+      mine = "#{Process.pid}-#{rand}"
+      File.write(path, mine)
+      sleep 0.002
+      assert_equal mine, File.read(path)
+    end
   end
 end
