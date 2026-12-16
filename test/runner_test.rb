@@ -205,6 +205,38 @@ class RunnerTest < Minitest::Test
     assert_equal "stable", T.must(alone).status
   end
 
+  # The second copy gets the next TEST_ENV_NUMBER, as parallel_tests gives
+  # its second process: a file named by it is not shared, a fixed one is.
+  def test_run_pair_condition_gives_copies_their_own_env_number
+    assert_equal({}, Runner::Workers.copy_env(0, {}))
+    assert_equal({ "TEST_ENV_NUMBER" => "2" }, Runner::Workers.copy_env(1, {}))
+    assert_equal({ "TEST_ENV_NUMBER" => "2" }, Runner::Workers.copy_env(1, { "TEST_ENV_NUMBER" => "" }))
+    assert_equal({ "TEST_ENV_NUMBER" => "4" }, Runner::Workers.copy_env(1, { "TEST_ENV_NUMBER" => "3" }))
+
+    file = "#{FIXTURES}/shared/shared_test.rb"
+    pair = Runner::Condition.new(pair: true)
+    fixed, = Runner.run(run_opts(file: file, tests: ["test_fixed_file"], count: 15, condition: pair))
+    own, = Runner.run(run_opts(file: file, tests: ["test_env_file"], count: 15, condition: pair))
+    assert_operator T.must(fixed).fails, :>, 0, "a fixed file name, two copies"
+    assert_equal ["stable", 30], [T.must(own).status, T.must(own).runs]
+  end
+
+  # Without a database for the second copy, pair is noted as not run, not
+  # reported as a shared resource, and the test's other runs still count.
+  def test_run_budget_notes_pair_without_second_database
+    workers = Runner::Workers.new
+    target = Runner::Target.new(dir: ROOT, file: "#{FIXTURES}/shared/shared_test.rb", test: "test_needs_database")
+    results, = Runner.run_budget([target], Runner::Budget.new(total: 3.0, max_runs: 60, workers: workers,
+                                                                conditions: [Runner::Condition.new, Runner::Condition.new(pair: true)]))
+    r = T.must(results.first)
+    assert_equal ["stable", 0], [r.status, r.fails]
+    assert_operator r.runs, :>, 0
+    assert(r.notes.any? { |n| n.start_with?("pair: not run") && n.include?("TEST_ENV_NUMBER=2") }, r.notes.inspect)
+    assert workers.unavailable(ROOT)
+  ensure
+    workers&.close
+  end
+
   # Connections beyond this machine are reported; local ones are not.
   def test_run_reports_network
     file = "#{FIXTURES}/shared/shared_test.rb"

@@ -34,7 +34,13 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    their time goes to the others. If your tests run in parallel processes
    (parallel_tests, flatware, turbo_tests or Rails' `parallelize`), it also
    runs two copies of each test at once, which brings out fixed ports, file
-   paths and keys they share. And alone with the clock moved to the end of
+   paths and keys they share. The second copy gets `TEST_ENV_NUMBER=2`, as
+   parallel_tests' second process does, so whatever you name by it (the test
+   database, a Redis namespace, a tmp dir) is its own, as in CI. If that
+   database doesn't exist (`rake parallel:create parallel:prepare` makes it),
+   the condition is noted as not run rather than reported. Rails'
+   `parallelize` names databases by worker instead, so there both copies
+   share one. And alone with the clock moved to the end of
    a day, a month and a year, where "tomorrow" and "next month" go wrong.
    And **cold**: three runs, each the first and only test in a brand-new
    process with nothing preloaded and nothing checked around it, exactly as

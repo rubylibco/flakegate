@@ -131,6 +131,10 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   (`alone,pair`, `-pair`, on by default when `Runner.parallel_project?`)
   runs a second copy of the test's worker (`Workers#get`'s `copy:`) at the
   same time (`Runner.call_pair`); `diagnose` names "shared resource". The
+  copy gets `Workers.copy_env` (the next `TEST_ENV_NUMBER`) and its own
+  preloader; when it fails on a missing database (`Runner::NO_DATABASE`)
+  and the first copy does not, `Runner::Unavailable` drops pair for the
+  directory with a note. The
   driver's `Network` (`network.rb`, hooks in `network_hooks.rb`, untyped)
   notes TCP connections to non-local hosts into `Result#network`. Go would
   run two `go test` processes and wrap `net.Dial` the same way.

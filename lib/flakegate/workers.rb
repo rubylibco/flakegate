@@ -22,12 +22,13 @@ module Flakegate
         const :status, String # how the process ended, when it did, e.g. "exit status 3"
       end
 
-      # spawn starts a driver as a new process running cmd in dir.
-      sig { params(cmd: T::Array[String], dir: String).returns(Worker) }
-      def self.spawn(cmd, dir)
+      # spawn starts a driver as a new process running cmd in dir, with env
+      # added to the environment.
+      sig { params(cmd: T::Array[String], dir: String, env: T::Hash[String, String]).returns(Worker) }
+      def self.spawn(cmd, dir, env: {})
         files = Files.new
         reader, input = IO.pipe
-        pid = T.unsafe(Process).spawn({ "FLAKEGATE_EVENTS" => files.events }, *cmd, chdir: dir,
+        pid = T.unsafe(Process).spawn(env.merge("FLAKEGATE_EVENTS" => files.events), *cmd, chdir: dir,
                                       in: reader, out: File::NULL, err: files.stderr, pgroup: true)
         reader.close
         new(pid, input, files, forked: false)
@@ -224,13 +225,13 @@ module Flakegate
       sig { returns(T.nilable(String)) }
       attr_reader :failed
 
-      sig { params(cmd: T::Array[String], dir: String, cancel: T.nilable(Cancel)).void }
-      def initialize(cmd, dir, cancel)
+      sig { params(cmd: T::Array[String], dir: String, cancel: T.nilable(Cancel), env: T::Hash[String, String]).void }
+      def initialize(cmd, dir, cancel, env: {})
         ours, theirs = UNIXSocket.pair
         @sock = T.let(ours, UNIXSocket)
         @err = T.let(Tempfile.new("flakegate-preload"), Tempfile)
         # macOS stops a forked process that uses some system libraries unless told not to, as Spring does.
-        env = { "OBJC_DISABLE_INITIALIZE_FORK_SAFETY" => "YES" }
+        env = env.merge("OBJC_DISABLE_INITIALIZE_FORK_SAFETY" => "YES")
         @pid = T.let(T.unsafe(Process).spawn(env, *cmd, chdir: dir, in: File::NULL, out: File::NULL,
                                                         err: T.must(@err.path), 3 => theirs, pgroup: true), Integer)
         theirs.close
@@ -331,7 +332,28 @@ module Flakegate
 
       # dir, file, scope, tests (alone only), ruby, and which copy (see Condition#pair)
       Key = T.type_alias { [String, String, String, T::Array[String], T.nilable(T::Array[String]), Integer] }
-      PreloadKey = T.type_alias { [String, Symbol, T.nilable(T::Array[String])] }
+      PreloadKey = T.type_alias { [String, Symbol, T.nilable(T::Array[String]), Integer] }
+
+      # copy_env is the environment a copy of a worker gets beyond flakegate's
+      # own (see Condition#pair). The second copy gets the next
+      # TEST_ENV_NUMBER, as parallel_tests gives its second process, so an app
+      # that names its test database, Redis namespace or tmp dir by it gets
+      # its own in each copy, as in parallel CI; sharing one would show
+      # collisions CI never has.
+      sig { params(copy: Integer, env: T::Hash[String, T.nilable(String)]).returns(T::Hash[String, String]) }
+      def self.copy_env(copy, env = ENV.to_h)
+        return {} if copy.zero?
+
+        { "TEST_ENV_NUMBER" => ([env["TEST_ENV_NUMBER"].to_i, 1].max + copy).to_s }
+      end
+
+      # unavailable says why copies cannot run in dir, as found by
+      # Runner.call_pair, or nil.
+      sig { params(dir: String).returns(T.nilable(String)) }
+      def unavailable(dir) = @lock.synchronize { @unavailable[dir] }
+
+      sig { params(dir: String, why: String).void }
+      def mark_unavailable(dir, why) = @lock.synchronize { @unavailable[dir] ||= why }
 
       sig { returns(Integer) }
       attr_reader :started # processes started or forked, for tests
@@ -354,6 +376,7 @@ module Flakegate
         @started = T.let(0, Integer)
         @preload_failures = T.let([], T::Array[String])
         @boot_seconds = T.let(0.0, Float)
+        @unavailable = T.let({}, T::Hash[String, String])
         # run_budget's lanes share one Workers: get, fresh, release and close
         # hold this, and a preloader's socket is used by one fork at a time.
         @lock = T.let(Monitor.new, Monitor)
@@ -377,7 +400,7 @@ module Flakegate
         @lock.synchronize do
           ruby_cmd = ruby || Runner.ruby_command(dir)
           @started += 1
-          preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(group, "order") ||
+          preloader(dir, fw, ruby_cmd, ruby, cancel, 0)&.fork(group, "order") ||
             Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => group, "scope" => "order")], dir)
         end
       end
@@ -431,26 +454,30 @@ module Flakegate
         w&.close
         ruby_cmd = ruby || Runner.ruby_command(dir)
         fw = Runner.framework(file)
-        w = preloader(dir, fw, ruby_cmd, ruby, cancel)&.fork(file, scope.serialize)
-        w ||= Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => file, "scope" => scope.serialize)], dir)
+        # A copy loads the app in its own preloader, with its own environment.
+        w = preloader(dir, fw, ruby_cmd, ruby, cancel, copy)&.fork(file, scope.serialize)
+        w ||= Worker.spawn([*ruby_cmd, T.must(DRIVERS[fw]), JSON.generate("file" => file, "scope" => scope.serialize)], dir,
+                           env: Workers.copy_env(copy))
         @started += 1
         @by_key[key] = w
       end
 
-      # preloader returns the preloader for fw's tests in dir, starting it on
-      # first use, or nil if preloading is off or did not work there.
+      # preloader returns the preloader for fw's tests in dir for copy,
+      # starting it on first use, or nil if preloading is off or did not work
+      # there.
       sig do
         params(dir: String, fw: Symbol, cmd: T::Array[String], ruby: T.nilable(T::Array[String]),
-               cancel: T.nilable(Cancel)).returns(T.nilable(Preloader))
+               cancel: T.nilable(Cancel), copy: Integer).returns(T.nilable(Preloader))
       end
-      def preloader(dir, fw, cmd, ruby, cancel)
+      def preloader(dir, fw, cmd, ruby, cancel, copy)
         return nil unless @preload
 
-        key = [dir, fw, ruby]
+        key = [dir, fw, ruby, copy]
         p = @preloaders[key]
         unless p
           started = Runner.now
-          p = @preloaders[key] = Preloader.new([*cmd, PRELOAD_DRIVER, JSON.generate("framework" => fw.to_s)], dir, cancel)
+          p = @preloaders[key] = Preloader.new([*cmd, PRELOAD_DRIVER, JSON.generate("framework" => fw.to_s)], dir, cancel,
+                                               env: Workers.copy_env(copy))
           @boot_seconds += Runner.now - started
         end
         if (why = p.failed)
