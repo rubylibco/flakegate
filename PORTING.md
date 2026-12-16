@@ -210,7 +210,15 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   references by name with Prism (see the README), adds implicit uses (an RSpec
   example uses its groups' hooks; a Minitest test its class chain's `setup`),
   and treats the innermost declaration around a changed line as changed.
-  Go's interface-implementation pass is covered by name matching. Ruby-only
+  Go's interface-implementation pass is covered by name matching, narrowed
+  where Ruby can tell: a self call to the caller's class chain (superclasses,
+  `include`/`extend`/`prepend`, nested `ClassMethods`), `Const.x` and
+  `described_class.x` to `Const`'s chain (never every `initialize`), a let
+  to its own group, and a name defined in more than `AMBIGUOUS_OWNERS`
+  classes, called on an unknown receiver, to the classes the calling file
+  names. `Changes::Test#depth` (uses from the change) orders the tests and
+  `-max-tests` caps them; Go's type checker makes its selection exact, so it
+  has neither. Ruby-only
   additions: macros (`attr_*`, `delegate`, `scope`, associations, ...) declare
   the methods they define, and top-level code in helper and test files is a
   declaration every affected test uses (Go has no code outside declarations).

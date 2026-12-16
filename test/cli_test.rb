@@ -36,6 +36,14 @@ class CLITest < Minitest::Test
     end
   end
 
+  # Affected tests run nearest the change first, riskier first among equals.
+  def test_prioritize
+    t = ->(file, line, depth, risks = []) { Changes::Test.new(file: file, line: line, name: "", reason: "", depth: depth, risks: risks) }
+    found = [t.("spec/a_spec.rb", 1, 3), t.("spec/b_spec.rb", 9, 1), t.("spec/b_spec.rb", 2, 1, ["sleeps"]), t.("spec/c_spec.rb", 5, 0)]
+    got = CLI.send(:prioritize, found).map { |x| "#{x.file}:#{x.line}" }
+    assert_equal %w[spec/c_spec.rb:5 spec/b_spec.rb:2 spec/b_spec.rb:9 spec/a_spec.rb:1], got
+  end
+
   def test_run_count_flaky_exits_1
     code, out, = run_cli("-file", "#{FIXTURES}/flaky/flaky_test.rb", "-test", "test_foo,test_stable", "-count", "100")
     assert_equal 1, code, out

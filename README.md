@@ -267,9 +267,14 @@ The comment looks like this:
 ## How it finds affected tests
 
 Ruby has no static types, so flakegate parses your code with
-[Prism](https://github.com/ruby/prism) and links a call to every method of
-that name, narrowed to the receiver's class when the receiver is a constant
-(`Order.build`). Methods made by macros count as declarations too:
+[Prism](https://github.com/ruby/prism) and links each call by what it can
+see. A call with no receiver goes to the caller's class and what it inherits
+and includes; `Order.build` (or `described_class.build`) to `Order`'s;
+`Order.new` to `Order`'s `initialize` only. A call on any other value goes to
+every method of that name, except a common one (defined in more than 3
+classes, as `call`, `read` and `name` often are): then only to the classes
+the calling file names. A `let` or `subject` is seen only inside its own
+group. Methods made by macros count as declarations too:
 `attr_*`, `alias_method`, `define_method`, `delegate`, Rails' `scope` and
 associations (`has_many :orders` defines `orders`, `order_ids` and so on).
 Top-level code runs before tests, so a change to it picks them: in
@@ -279,8 +284,12 @@ in a test file, such as its requires, the tests in that file.
 
 It errs toward picking more tests, never fewer, with these exceptions: code
 reached only through computed names (`send(name)`, `define_method(name)` with
-a name built at run time, `method_missing`) is not followed, and changes to
-files that are not Ruby (views, YAML fixtures, factories' data) pick no tests.
+a name built at run time, `method_missing`) is not followed, nor a common
+method name called on a value whose class the calling file never names, and
+changes to files that are not Ruby (views, YAML fixtures, factories' data)
+pick no tests. Tests run nearest the change first: those that changed, then
+those that call it, and so on, so a budget too small for all of them goes to
+the likeliest; `-max-tests` (2000 by default) caps how many are picked.
 Files under `vendor`, `tmp`, `log`, `coverage`, `fixtures` and `testdata`,
 and files ignored by git, are skipped.
 

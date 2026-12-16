@@ -15,10 +15,16 @@ module Flakegate
   # that reaches it, directly or through other code.
   #
   # Ruby has no static types, so where Go's flakegate follows the type
-  # checker, this links a call to every method of that name, narrowed to the
-  # receiver's class when the receiver is a constant (Order.build). It errs
-  # toward picking more tests, never fewer, except for code reached only by
-  # metaprogramming (send with a computed name, define_method, method_missing).
+  # checker, this resolves a call by what it can see: a call with no
+  # receiver to the methods of the caller's class and the classes and
+  # modules above it; Order.build to Order's; and a call on any other
+  # receiver to every method of that name, unless the name is common (more
+  # than AMBIGUOUS_OWNERS classes define it, as initialize, call and read
+  # are), when only the classes the caller's file names count. A let is
+  # seen only inside its group. It errs toward picking more tests, except
+  # for code reached only by metaprogramming (send with a computed name,
+  # define_method, method_missing) and common names called on a value whose
+  # class the calling file never names.
   module Changes
     extend T::Sig
 
@@ -32,6 +38,7 @@ module Flakegate
       const :name, String # e.g. "OrderTest#test_total" or "Order#total adds items"
       const :reason, String # "changed", or "uses changed <name>"
       const :risks, T::Array[String], default: [] # what in its code often makes tests flaky, e.g. "sleeps"; see RISKS
+      const :depth, Integer, default: 0 # uses between it and the change: 0 if it changed, 1 if it uses the change directly
 
       extend T::Sig
 
@@ -69,6 +76,11 @@ module Flakegate
     # MAX_WEIGHT caps a test's share of the budget, as a multiple of a test with no risk.
     MAX_WEIGHT = 3.0
 
+    # AMBIGUOUS_OWNERS is how many classes may define a method name before a
+    # call to it on an unknown receiver counts only for the classes the
+    # calling file names.
+    AMBIGUOUS_OWNERS = 3
+
     # SKIP_DIRS are directories whose Ruby files are not the project's code or tests.
     SKIP_DIRS = T.let(%w[vendor node_modules tmp log coverage fixtures testdata].freeze, T::Array[String])
 
@@ -103,12 +115,12 @@ module Flakegate
         g = Graph.build(files)
         sources = T.let({}, T::Hash[String, T::Array[String]])
 
-        g.affected_tests(changed).filter_map do |test, cause|
+        g.affected_tests(changed).filter_map do |test, cause, depth|
           rel = Pathname(test.file).relative_path_from(dir).to_s
           next if rel.start_with?("..")
 
           reason = cause.equal?(test) ? "changed" : "uses changed #{cause.name}"
-          Test.new(file: rel, line: test.first_line, name: test.name, reason: reason, risks: risks(test_code(test, sources)))
+          Test.new(file: rel, line: test.first_line, name: test.name, reason: reason, risks: risks(test_code(test, sources)), depth: depth)
         end
       end
 
@@ -227,6 +239,7 @@ module Flakegate
       const :kind, Symbol # :call, :sym, :const or :shared
       const :name, String
       const :scope, String, default: "" # :call: the receiver constant; :const: the full path as written
+      const :self_call, T::Boolean, default: false # :call with no receiver, or self
     end
 
     # Graph holds every declaration in the project and the declarations each one uses.
@@ -259,6 +272,13 @@ module Flakegate
         @mt_hooks = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[Node]]) # class -> setup and teardown
         @mt_tests = T.let([], T::Array[[Node, String]]) # Minitest test and its class
         @globals = T.let([], T::Array[[Node, Symbol]]) # top-level code, and whose tests it reaches: :file, :rspec or :minitest
+        @includes = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[String]]) # class -> modules it includes, extends or prepends
+        @nested = T.let(Hash.new { |h, k| h[k] = [] }, T::Hash[String, T::Array[String]]) # module -> modules defined in it (ClassMethods)
+        @let_scope = T.let({}.compare_by_identity, T::Hash[Node, T.nilable(Node)]) # let -> its group; nil in shared examples, seen from anywhere
+        @file_consts = T.let(Hash.new { |h, k| h[k] = Set.new }, T::Hash[String, T::Set[String]]) # file -> constants it names or defines
+        @chains = T.let({}, T::Hash[String, T::Set[String]])
+        @classes = T.let(Set.new, T::Set[String])
+        @consts = T.let(Set.new, T::Set[String])
       end
 
       sig { params(file: String).void }
@@ -285,6 +305,16 @@ module Flakegate
       sig { params(klass: String, superclass: String).void }
       def superclass(klass, superclass) = @superclass[klass] = superclass
 
+      sig { params(klass: String, mod: String).void }
+      def include(klass, mod) = T.must(@includes[klass]) << mod
+
+      sig { params(outer: String, inner: String).void }
+      def nested(outer, inner) = T.must(@nested[outer]) << inner
+
+      # let_scope records the group a let is seen in, or nil for one in shared examples.
+      sig { params(let: Node, group: T.nilable(Node)).void }
+      def let_scope(let, group) = @let_scope[let] = group
+
       sig { params(klass: String, hook: Node).void }
       def minitest_hook(klass, hook) = T.must(@mt_hooks[klass]) << hook
 
@@ -298,7 +328,18 @@ module Flakegate
       sig { void }
       def link
         @refs.each do |node, refs|
-          refs.each { |ref| resolve(ref).each { |t| node.uses << t unless t.equal?(node) } }
+          consts = T.must(@file_consts[node.file])
+          consts << node.owner unless node.owner.empty?
+          refs.each { |ref| consts << ref.name if ref.kind == :const }
+        end
+        @by_ident.each_value do |nodes|
+          nodes.each do |n|
+            @classes << n.ident if n.kind == :class
+            @consts << n.ident if n.kind == :const
+          end
+        end
+        @refs.each do |node, refs|
+          refs.each { |ref| resolve(ref, node).each { |t| node.uses << t unless t.equal?(node) } }
         end
         @implicit.each { |user, used| used.each { |u| user.uses << u } }
         @mt_tests.each do |test, klass|
@@ -314,8 +355,8 @@ module Flakegate
 
       # affected_tests walks back from the changed declarations to every test
       # that uses them, and returns those tests in file and line order with the
-      # change each reaches.
-      sig { params(changed: T::Hash[String, T::Array[LineRange]]).returns(T::Array[[Node, Node]]) }
+      # change each reaches and how many uses away it is (0 if it changed).
+      sig { params(changed: T::Hash[String, T::Array[LineRange]]).returns(T::Array[[Node, Node, Integer]]) }
       def affected_tests(changed)
         users = T.let(Hash.new { |h, k| h[k] = [] }.compare_by_identity, T::Hash[Node, T::Array[Node]])
         @by_file.each_value do |nodes|
@@ -324,25 +365,29 @@ module Flakegate
         users.each_value { |list| list.sort_by!(&:sort_key) }
 
         cause = T.let({}.compare_by_identity, T::Hash[Node, Node])
+        depth = T.let({}.compare_by_identity, T::Hash[Node, Integer])
         queue = T.let([], T::Array[Node])
         changed.each do |file, ranges|
           innermost(file, ranges).each do |n|
             cause[n] = n
+            depth[n] = 0
             queue << n
           end
         end
         queue.sort_by!(&:sort_key)
-        until queue.empty?
+        until queue.empty? # breadth first, so each test's depth is its shortest path
           n = T.must(queue.shift)
           users.fetch(n, []).each do |u|
             next if cause.key?(u)
 
             cause[u] = T.must(cause[n])
+            # An example reaches its group's hooks and lets through the group: that step is not a use.
+            depth[u] = T.must(depth[n]) + (n.kind == :group ? 0 : 1)
             queue << u
           end
         end
 
-        cause.select { |n, _| n.kind == :test }.to_a.sort_by { |n, _| n.sort_key }
+        cause.select { |n, _| n.kind == :test }.map { |n, c| [n, c, T.must(depth[n])] }.sort_by { |n, _, _| n.sort_key }
       end
 
       private
@@ -364,6 +409,61 @@ module Flakegate
             t.uses << node if hit
           end
         end
+      end
+
+      # in_chain keeps the candidates defined in klass or above it: its
+      # superclasses and the modules they include, extend or prepend, with
+      # the modules nested in those (ActiveSupport::Concern's ClassMethods).
+      sig { params(cands: T::Array[Node], klass: String).returns(T::Array[Node]) }
+      def in_chain(cands, klass)
+        chain = chain(klass)
+        cands.select { |n| chain.include?(n.owner) }
+      end
+
+      sig { params(klass: String).returns(T::Set[String]) }
+      def chain(klass)
+        @chains[klass] ||= begin
+          seen = T.let(Set.new, T::Set[String])
+          todo = T.let([[klass, false]], T::Array[[String, T::Boolean]]) # name, and whether it is an included module
+          until todo.empty?
+            k, mod = T.must(todo.pop)
+            next unless seen.add?(k)
+
+            todo << [T.must(@superclass[k]), false] if @superclass.key?(k)
+            @includes.fetch(k, []).each { |m| todo << [m, true] }
+            @nested.fetch(k, []).each { |m| todo << [m, true] } if mod # an included module's ClassMethods, not a class's own nested classes
+          end
+          seen
+        end
+      end
+
+      # seen keeps the candidates a call on an unknown receiver may mean, from
+      # from's code: lets in its group (or in shared examples); and methods
+      # of any class, unless the name is common, when only those of classes
+      # from's file names or defines, or that from's class inherits.
+      sig { params(cands: T::Array[Node], from: Node).returns(T::Array[Node]) }
+      def seen(cands, from)
+        lets, methods = cands.partition { |n| n.kind == :let }
+        lets = lets.select { |l| let_seen?(l, from) }
+        if methods.map(&:owner).uniq.size > AMBIGUOUS_OWNERS
+          named = T.must(@file_consts[from.file])
+          mine = from.owner.empty? ? Set.new : chain(from.owner)
+          methods = methods.select { |m| m.owner.empty? || named.include?(m.owner) || mine.include?(m.owner) }
+        end
+        lets + methods
+      end
+
+      # let_seen? reports whether from's code can call let: from inside its
+      # group, or from anywhere for a let in shared examples, or from shared
+      # examples, which run inside whichever group includes them.
+      sig { params(let: Node, from: Node).returns(T::Boolean) }
+      def let_seen?(let, from)
+        return true if %i[shared part].include?(from.kind)
+
+        group = @let_scope.fetch(let, nil)
+        return true if group.nil?
+
+        from.file == group.file && from.first_line >= group.first_line && from.last_line <= group.last_line
       end
 
       # innermost returns, for each changed line in file, the smallest
@@ -388,17 +488,30 @@ module Flakegate
         found.to_a.sort_by(&:sort_key)
       end
 
-      sig { params(ref: Ref).returns(T::Array[Node]) }
-      def resolve(ref)
+      # resolve returns the declarations ref, found in from's code, may mean.
+      sig { params(ref: Ref, from: Node).returns(T::Array[Node]) }
+      def resolve(ref, from)
         cands = @by_ident.fetch(ref.name, [])
         case ref.kind
         when :call, :sym
           cands = cands.select { |n| CALLABLE.include?(n.kind) }
-          unless ref.scope.empty?
-            narrowed = cands.select { |n| n.owner == ref.scope }
-            cands = narrowed unless narrowed.empty?
+          return [] if cands.empty?
+
+          if ref.kind == :call && !ref.scope.empty? # Order.build: Order's, or what it inherits and includes
+            known = @classes.include?(ref.scope)
+            if known
+              found = in_chain(cands, ref.scope)
+              return found unless found.empty?
+            end
+            # Object's initialize, or a method of a library's class.
+            return [] if ref.name == "initialize" || !(known || @consts.include?(ref.scope))
+          elsif (ref.kind == :sym || ref.self_call) && !from.owner.empty? # self's, as are names in its class body (before_action :x)
+            found = in_chain(cands.reject { |n| n.kind == :let }, from.owner)
+            return found unless found.empty?
           end
-          cands
+          return [] if ref.name == "initialize" # called only through new and super
+
+          seen(cands, from)
         when :const
           cands = cands.select { |n| n.kind == :class || n.kind == :const }
           exact = cands.select { |n| n.name == ref.scope || n.name.end_with?("::#{ref.scope}") }
@@ -463,6 +576,7 @@ module Flakegate
         @minitest = T.let(base.end_with?("_test.rb") || base.start_with?("test_"), T::Boolean)
         @own = T.let(Set.new.compare_by_identity, T::Set[Prism::Node]) # Prism nodes that are declarations
         @scans = T.let([], T::Array[[Node, Prism::Node]])
+        @described = T.let({}.compare_by_identity, T::Hash[Node, String]) # declaration -> the class its outermost describe names
       end
 
       sig { params(program: Prism::Node).void }
@@ -479,7 +593,7 @@ module Flakegate
         else
           visit(program, Context.new)
         end
-        @scans.each { |node, root| @graph.add_refs(node, scan(root)) }
+        @scans.each { |node, root| @graph.add_refs(node, scan(root, @described.fetch(node, ""))) }
       end
 
       private
@@ -547,6 +661,7 @@ module Flakegate
         if node.is_a?(Prism::ClassNode) && node.superclass
           @graph.superclass(ident, T.must(node.superclass).slice.split("::").last.to_s)
         end
+        @graph.nested(ctx.ns.last.to_s, ident) unless ctx.ns.empty?
         inner = Context.new(ns: [*ctx.ns, *path.split("::")], groups: ctx.groups, descs: ctx.descs, shared: ctx.shared)
         visit(node.body, inner)
       end
@@ -573,6 +688,12 @@ module Flakegate
         rspec_receiver = node.receiver.nil? || (node.receiver.is_a?(Prism::ConstantReadNode) && node.receiver&.slice == "RSpec")
         rspec = rspec_receiver && (@spec || !ctx.groups.empty? || !node.receiver.nil?)
         return if visit_macro(node, ctx)
+
+        if %i[include extend prepend].include?(name) && node.receiver.nil? && !ctx.ns.empty?
+          node.arguments&.arguments&.each do |a|
+            @graph.include(ctx.ns.last.to_s, a.slice.split("::").last.to_s) if a.is_a?(Prism::ConstantReadNode) || a.is_a?(Prism::ConstantPathNode)
+          end
+        end
 
         unless block.is_a?(Prism::BlockNode)
           node.compact_child_nodes.each { |c| visit(c, ctx) }
@@ -602,7 +723,8 @@ module Flakegate
           sym = node.arguments&.arguments&.first
           let_name = sym.is_a?(Prism::SymbolNode) ? sym.unescaped : "subject"
           idents = name.to_s.start_with?("subject") ? [let_name, "subject"] : [let_name]
-          declare(:let, node, name: "#{name}(:#{let_name}) in #{join_desc(ctx.descs)}", ident: let_name, ctx: ctx, idents: idents)
+          let = declare(:let, node, name: "#{name}(:#{let_name}) in #{join_desc(ctx.descs)}", ident: let_name, ctx: ctx, idents: idents)
+          @graph.let_scope(let, ctx.shared ? nil : ctx.groups.last)
           visit(block.body, ctx)
         elsif rspec && HOOKS.include?(name) && !ctx.groups.empty?
           hook = declare(:hook, node, name: "#{name} hook in #{join_desc(ctx.descs)}", ident: "", ctx: ctx)
@@ -696,15 +818,18 @@ module Flakegate
       def declare(kind, node, name:, ident:, ctx:, scan: true, idents: nil)
         n = Node.new(kind: kind, name: name, ident: ident, owner: ctx.ns.last.to_s, file: @file, loc: node.location)
         @graph.add(n, idents: (idents || [ident]).reject(&:empty?))
+        described = ctx.descs.first.to_s
+        @described[n] = described.split("::").last.to_s if described.match?(/\A(::)?[A-Z]\w*(::[A-Z]\w*)*\z/)
         @own << node
         @scans << [n, node] if scan
         n
       end
 
       # scan collects the references in a declaration's own code, leaving out
-      # the declarations nested in it, which have their own.
-      sig { params(root: Prism::Node).returns(T::Array[Ref]) }
-      def scan(root)
+      # the declarations nested in it, which have their own. described is the
+      # class described_class means there, or "".
+      sig { params(root: Prism::Node, described: String).returns(T::Array[Ref]) }
+      def scan(root, described = "")
         refs = T.let([], T::Array[Ref])
         stack = T.let([root], T::Array[Prism::Node])
         until stack.empty?
@@ -714,8 +839,11 @@ module Flakegate
           case node
           when Prism::CallNode
             recv = node.receiver
-            scope = recv.is_a?(Prism::ConstantReadNode) || recv.is_a?(Prism::ConstantPathNode) ? recv.slice.split("::").last.to_s : ""
-            refs << Ref.new(kind: :call, name: node.name.to_s, scope: scope)
+            scope = if recv.is_a?(Prism::ConstantReadNode) || recv.is_a?(Prism::ConstantPathNode) then recv.slice.split("::").last.to_s
+                    elsif recv.is_a?(Prism::CallNode) && recv.name == :described_class && recv.receiver.nil? then described
+                    else ""
+                    end
+            refs << Ref.new(kind: :call, name: node.name.to_s, scope: scope, self_call: recv.nil? || recv.is_a?(Prism::SelfNode))
             refs << Ref.new(kind: :call, name: "initialize", scope: scope) if node.name == :new && !scope.empty?
             refs << Ref.new(kind: :shared, name: string_arg(node)) if INCLUDE_SHARED.include?(node.name)
           when Prism::SymbolNode
