@@ -246,6 +246,11 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
   additions: macros (`attr_*`, `delegate`, `scope`, associations, ...) declare
   the methods they define, and top-level code in helper and test files is a
   declaration every affected test uses (Go has no code outside declarations).
+  `DataFiles` (`data_changes.rb`) turns changes to factories, YAML fixtures,
+  `db/schema.rb` tables and app config into `Seed`s: test-side declarations
+  matching a seed's words seed the walk (one use deeper), and a seed without
+  words picks every test under its app at `APP_WIDE_DEPTH`. Go reads
+  `testdata` and embedded files differently and has no equivalent.
 - **Extra flags:** `-condition` (the condition for `-count`) and `-ruby` (how to
   run Ruby in the project).
 - **The action** installs flakegate by building this gem and `gem install`ing

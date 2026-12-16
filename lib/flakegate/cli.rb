@@ -124,8 +124,8 @@ module Flakegate
           if max_tests.positive? && found.size > max_tests
             cut = T.must(found[max_tests - 1]).depth
             found = found.first(max_tests)
-            stdout.puts "  rerunning the #{max_tests} that use the change most directly (up to #{Format.plural(cut, "step")} away); " \
-                        "-max-tests sets how many"
+            how = cut >= Changes::DataFiles::APP_WIDE_DEPTH ? "then tests every config change reaches" : "up to #{Format.plural(cut, "step")} away"
+            stdout.puts "  rerunning the #{max_tests} that use the change most directly (#{how}); -max-tests sets how many"
           end
           rows = found.map do |t|
             targets << Runner::Target.new(file: t.file, test: t.line.to_s, weight: t.weight)

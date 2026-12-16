@@ -301,12 +301,26 @@ Top-level code runs before tests, so a change to it picks them: in
 every RSpec test; in `test_helper.rb` or `test/support`, every Minitest test;
 in a test file, such as its requires, the tests in that file.
 
+Some files are used by tests without being called as code:
+
+- A change to a **factory** (`spec/factories`, `test/factories`) picks the
+  tests that build it (`create(:user)`, `build_stubbed :user`,
+  `association :user`, its aliases), directly or through a `let`, hook or
+  helper, along with the factories nested in it.
+- A change to a **fixture** (`test/fixtures/users.yml`) or to a table in
+  `db/schema.rb` picks the tests that load it (`users(:one)`,
+  `fixtures :users`) or name its model (`User`). The schema's version line
+  picks nothing.
+- A change to **app config** (`config/**/*.rb` and `*.yml`, except
+  `config/locales`), `db/structure.sql`, `db/seeds.rb`, or a factory file
+  outside any factory, can affect any test, so it picks every test in the
+  app, ranked after the tests the change reaches by a use.
+
 It errs toward picking more tests, never fewer, with these exceptions: code
 reached only through computed names (`send(name)`, `define_method(name)` with
 a name built at run time, `method_missing`) is not followed, nor a common
 method name called on a value whose class the calling file never names, and
-changes to files that are not Ruby (views, YAML fixtures, factories' data)
-pick no tests. Tests run nearest the change first: those that changed, then
+changes to views, assets and other files not listed above pick no tests. Tests run nearest the change first: those that changed, then
 those that call it, and so on, so a budget too small for all of them goes to
 the likeliest; `-max-tests` (2000 by default) caps how many are picked.
 Files under `vendor`, `tmp`, `log`, `coverage`, `fixtures` and `testdata`,
