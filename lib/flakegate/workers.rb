@@ -336,6 +336,10 @@ module Flakegate
       sig { returns(Integer) }
       attr_reader :started # processes started or forked, for tests
 
+      # live is how many workers are running now.
+      sig { returns(Integer) }
+      def live = @lock.synchronize { @by_key.count { |_, w| w.alive? } }
+
       sig { returns(T::Array[String]) }
       attr_reader :preload_failures # why preloading did not work, once per project and framework
 
@@ -388,6 +392,18 @@ module Flakegate
           keys.map { |k| @by_key.delete(k) }
         end
         done.each { |w| w&.close } # outside the lock: closing waits for the process to exit
+      end
+
+      # release_file ends the worker that runs file whole, once the file's
+      # targets are done or until its turn comes: each holds a loaded app, and
+      # a run over hundreds of files would otherwise keep hundreds of them.
+      sig { params(dir: String, file: String).void }
+      def release_file(dir, file)
+        done = @lock.synchronize do
+          keys = @by_key.keys.select { |k| k[0] == dir && k[1] == file && k[2] == Scope::WithFile.serialize }
+          keys.map { |k| @by_key.delete(k) }
+        end
+        done.each { |w| w&.close }
       end
 
       # close ends every worker and preloader.

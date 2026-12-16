@@ -386,6 +386,12 @@ module Flakegate
     # MAX_SUSPECTS caps the suspects of each kind: running only in failing runs, and only in passing ones.
     MAX_SUSPECTS = 3
 
+    # LEAK_CALLS is how many calls of a test alone check for leaks: the first
+    # measures and starts counting, the next ones count. Each check collects
+    # garbage twice and waits for threads, which in a large app costs more
+    # than the runs it delays.
+    LEAK_CALLS = 3
+
     # MAX_LEAK_LINES caps how much of a leaked thread's stack is kept.
     MAX_LEAK_LINES = 12
 
@@ -643,8 +649,11 @@ module Flakegate
         conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
         # Listing loads the app and the test files, which is part of the budget.
         deadline = now + budget.total
-        names, left_out = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers, on_missing: budget.on_missing)
         lanes = [budget.parallel, 1].max
+        # The files whose turn comes first keep the worker that listed them; the others are started again when their turn comes.
+        first = targets.map { |t| [t.dir, t.file] }.uniq.first(lanes)
+        names, left_out = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers, on_missing: budget.on_missing,
+                                        keep: first)
         gate = Gate.new
         lock = Mutex.new
         results = T.let(Array.new(targets.size), T::Array[T.nilable(Result)])
@@ -689,6 +698,8 @@ module Flakegate
               end
               results[i] = r
             end
+            t, = group.first
+            budget.workers&.release_file(t.dir, t.file) if t
           end
         end
         n = [lanes, queue.size].min
@@ -718,12 +729,13 @@ module Flakegate
       # a file does not load; with it, each missing test is passed to
       # on_missing and skipped, and the targets in a file that does not load
       # get its error, so one bad file does not stop the others.
+      # The worker that lists a file is ended afterwards unless [dir, file] is in keep.
       sig do
         params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel), workers: T.nilable(Workers),
-               on_missing: T.nilable(T.proc.params(location: String, why: String).void))
+               on_missing: T.nilable(T.proc.params(location: String, why: String).void), keep: T::Array[[String, String]])
           .returns([T::Hash[[String, String, String], String], T::Hash[Integer, String]])
       end
-      def check_targets(targets, ruby:, cancel:, workers:, on_missing: nil)
+      def check_targets(targets, ruby:, cancel:, workers:, on_missing: nil, keep: [])
         names = T.let({}, T::Hash[[String, String, String], String])
         left_out = T.let({}, T::Hash[Integer, String])
         targets.each_with_index.group_by { |t, _| [t.dir, t.file] }.each do |(dir, file), ts|
@@ -731,6 +743,7 @@ module Flakegate
           whys = T.let({}, T::Hash[String, String])
           begin
             missing = missing(dir, file, ts.map { |t, _| t.test }.uniq, names: found, whys: whys, ruby: ruby, cancel: cancel, workers: workers)
+            workers&.release_file(dir, file) unless keep.include?([dir, file])
           rescue Error => e
             raise unless on_missing
 
@@ -771,6 +784,7 @@ module Flakegate
         start = now
         round_budget = 0.0
         round = 0
+        leak_calls = 0
         loop do
           ci = round % n
           if ci.zero? # a new cycle: split what is left evenly between the conditions still running
@@ -804,6 +818,10 @@ module Flakegate
           end
 
           cond = T.must(conditions[ci])
+          # Leaks are checked for the test alone (see run), in its first LEAK_CALLS such calls, until both kinds are seen.
+          check_leaks = b.leaks && (total.leaked.zero? || total.files_left.zero?) && leak_calls < LEAK_CALLS &&
+                        cond.scope == Scope::Alone && !cond.cold
+          leak_calls += 1 if check_leaks
           round_start = now
           begin
             rs, took = through(gate, cond) do
@@ -811,7 +829,7 @@ module Flakegate
               [run(Options.new(
                 dir: t.dir, file: t.file, tests: [t.test], count: count,
                 condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
-                leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
+                leaks: check_leaks,
                 state: b.state && total.state_left.empty?, network: b.network,
                 # What is left of the share, with time to load the test the
                 # first time: a slow or hung round must not run far past it.
