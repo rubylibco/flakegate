@@ -36,6 +36,14 @@ It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegat
    runs two copies of each test at once, which brings out fixed ports, file
    paths and keys they share. And alone with the clock moved to the end of
    a day, a month and a year, where "tomorrow" and "next month" go wrong.
+   And **cold**: three runs, each the first and only test in a brand-new
+   process with nothing preloaded and nothing checked around it, exactly as
+   `bundle exec rspec FILE:LINE` runs it. Warm processes hide a test that
+   fails only when nothing ran before it (a connection's first `BEGIN`, a
+   cache or class set up on first use), which CI's random order and
+   sharding put first now and then; when it fails cold and passes warm,
+   the likely cause is "first use in a process", and the reproduce command
+   is the framework's own.
    When a test fails on some runs, flakegate replays a failed run's seed: a
    test that fails every time with that seed fails on its random data.
    Tests whose code often makes tests flaky (it sleeps, reads the clock, uses
@@ -91,7 +99,9 @@ CartTest#test_add_item flaky
 
 It exits with 0 if every test is stable, 1 if any test failed at least once
 and didn't fail as often before your change, and 2 if it could not run. Test names are checked before any run, so a typo
-fails in seconds. If one test cannot be run, or you stop flakegate early, it
+in `-test` fails in seconds. An affected test flakegate picked but cannot find
+(defined conditionally, or left out by a filter) is skipped with a warning, and
+the rest still run. If one test cannot be run, or you stop flakegate early, it
 still reports every result it has, and exits with 2.
 
 Common options:
@@ -99,7 +109,7 @@ Common options:
 | Option | What it does |
 | --- | --- |
 | `-base main` | Branch to compare against |
-| `-budget 2m` | How long to spend running tests |
+| `-budget 2m` | How long to spend, from start to report: finding tests and loading the app count too. Tests whose turn comes after it are reported as not run; if it still runs well over, it says what took the time |
 | `-leaks=false` | Don't report threads tests leave running |
 | `-state=false` | Don't report shared state tests leave changed |
 | `-trace=false` | Don't rerun flaky tests with line tracing |
@@ -110,6 +120,7 @@ Common options:
 | `-pair true` | Also run two copies of each test at once (default `auto`: when your tests run in parallel processes) |
 | `-network=false` | Don't report tests that connect beyond this machine |
 | `-travel=false` | Don't run tests with the clock at the end of a day, month and year |
+| `-cold=false` | Don't run tests first and alone in a new process (each of its 3 runs loads the app) |
 | `-count 3 -seed 4242` | Rerun a test with the seed of a run that failed |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |

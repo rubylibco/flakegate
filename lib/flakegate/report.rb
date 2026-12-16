@@ -33,10 +33,12 @@ module Flakegate
       bad = results.count { |r| r.fails.positive? } - already
       skipped = results.count { |r| r.status == "skipped" }
       errored = results.count { |r| r.status == "error" }
+      unrun = results.count { |r| r.status == "not run" }
       notes = []
       notes << "#{already} more failed as often before this change" if already.positive?
       notes << "#{errored} could not be run" if errored.positive?
       notes << "#{skipped} skipped" if skipped.positive?
+      notes << "#{unrun} not run before the budget ran out" if unrun.positive?
       leaking = results.count { |r| r.leaked.positive? }
       if leaking == 1
         notes << "1 leaves threads running"
@@ -98,7 +100,7 @@ module Flakegate
       results.each do |r|
         next unless Format.needs_details(r)
 
-        what = r.repro.empty? ? "details" : "details and reproduce command"
+        what = Format.repro(r).empty? ? "details" : "details and reproduce command"
         b << "\n<details><summary><code>#{html(r.display_name)}</code> #{r.status}: #{what}</summary>\n\n"
         b << "**Compared with base:** #{cell(on_base[r.location].to_s)}.\n\n" if on_base[r.location]
         b << "Could not finish running it:\n\n```text\n#{r.err.strip}\n```\n\n" unless r.err.empty?
@@ -139,7 +141,7 @@ module Flakegate
           r.state_left.each { |l| b << "#{l}\n" }
           b << "```\n\n"
         end
-        b << "Reproduce:\n\n```sh\n#{r.repro}\n```\n\n" unless r.repro.empty?
+        b << "Reproduce:\n\n```sh\n#{Format.repro(r)}\n```\n\n" unless Format.repro(r).empty?
         b << "</details>\n"
       end
 
@@ -209,6 +211,16 @@ module Flakegate
 
     class << self
       extend T::Sig
+
+      # repro is the command to replay r's failure: the framework's own,
+      # which is a cold run, when it fails on first use in a process, else
+      # the one that replays its first failed run.
+      sig { params(r: Runner::Result).returns(String) }
+      def repro(r)
+        return r.cold_repro if !r.cold_repro.empty? && Diagnose.explain(r)&.cause == "first use in a process"
+
+        r.repro
+      end
 
       # needs_details reports whether a test gets a details section: it failed,
       # errored, left threads running or left state changed.
@@ -305,6 +317,7 @@ module Flakegate
 
           "could not finish running it after #{r.runs} runs: #{msg}"
         when "skipped" then "skipped itself every run, so not checked"
+        when "not run" then "not run: the budget ran out before its turn"
         when "stable" then "fails <#{percent(r.max_fail_rate)} of runs (95% confidence)"
         when "flaky" then "fails about #{percent(r.fail_rate)} of runs"
         else "fails every run"

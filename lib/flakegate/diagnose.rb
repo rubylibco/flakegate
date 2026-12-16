@@ -52,9 +52,9 @@ module Flakegate
         return nil if r.fails.zero?
 
         text = Array(r.first_failure).join("\n")
-        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled =
-          compare(r.tallies)
-        cond = [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired,
+        with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled,
+          worse_cold = compare(r.tallies)
+        cond = [worse_cold, with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired,
                 worse_traveled].compact # what the run conditions show
         leaked = nil
         if r.leaked.positive?
@@ -80,6 +80,17 @@ module Flakegate
             cause: "async wait",
             advice: "the test waits a fixed time for work done elsewhere; wait for a signal (Queue, ConditionVariable, Thread#join) or poll with a longer deadline",
             evidence: ["the failure is a timeout (#{quote(T.must(m[0]))})", *cond]
+          )
+        elsif worse_cold
+          # Before the failure's words: a count off by one reads like test order, and it is not.
+          Diagnosis.new(
+            cause: "first use in a process",
+            advice: "it fails when it is the first test to run in a new process, and passes once another test ran there: something it " \
+                    "uses is set up lazily on first use, inside what it measures or expects (a database connection and its first " \
+                    "BEGIN or schema query, often a second database's; a cache filled, a class loaded, a constant memoized); " \
+                    "set it up in the test's own setup or a before(:suite) hook, or leave first use out of what it counts. " \
+                    "CI's random order and sharding put it first now and then",
+            evidence: cond
           )
         elsif (replayed = r.seed_replay) && replayed[2].positive? && replayed[1] == replayed[2]
           seed, = replayed
@@ -177,7 +188,7 @@ module Flakegate
       sig do
         params(tallies: T::Array[Runner::Tally])
           .returns([T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String), T.nilable(String),
-                    T.nilable(String), T.nilable(String)])
+                    T.nilable(String), T.nilable(String), T.nilable(String)])
       end
       def compare(tallies)
         alone = Count.new
@@ -189,7 +200,12 @@ module Flakegate
         unordered = Count.new
         paired = Count.new
         traveled = Count.new
+        cold = Count.new
         tallies.each do |t|
+          if t.condition.cold # compared with warm runs alone
+            cold.add(t)
+            next
+          end
           if t.condition.travel
             traveled.add(t)
             next
@@ -239,7 +255,11 @@ module Flakegate
         worse_traveled = if worse(traveled, calm)
                            "fails more with the clock at the end of a day, month or year (#{traveled.fails}/#{traveled.runs} vs #{calm.fails}/#{calm.runs})"
                          end
-        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled]
+        worse_cold = if worse(cold, alone)
+                       "fails when it runs first in a new process (#{cold.fails}/#{cold.runs}) and seldom once warm (#{alone.fails}/#{alone.runs} alone)"
+                     end
+        [with_file_only, alone_only, worse_under_stress, worse_in_other_zone, worse_under_chaos, worse_unordered, worse_paired, worse_traveled,
+         worse_cold]
       end
 
       # binom_cdf is the chance of k or fewer successes in n trials with success chance p.

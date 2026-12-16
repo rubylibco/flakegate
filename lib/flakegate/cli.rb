@@ -34,6 +34,8 @@ module Flakegate
       def run(args, stdout, stderr, cancel: Cancel.new)
         return run_stress(T.must(args[1..]), stdout, stderr) if args.first == "stress"
 
+        start = Runner.now # -budget counts from here: finding tests and loading the app are part of it
+
         fs = Flags.new("flakegate", stderr)
         fs.define("base", :string, "main", "git ref to compare against; tests affected since its merge base are rerun")
         fs.define("file", :string, "", "test file the -test names are in, e.g. spec/orders_spec.rb (with -test)")
@@ -43,7 +45,7 @@ module Flakegate
         fs.define("max-runs", :int, 1000, "most runs per test within the budget")
         fs.define("max-tests", :int, 2000, "most affected tests to rerun: the ones that use the change most directly, and the tests that changed")
         fs.define("count", :int, 0, "run each test exactly this many times instead of using -budget")
-        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered, ,pair or ,travel")
+        fs.define("condition", :string, "alone", "with -count: alone, file (the whole file in a random order), and optionally ,stress, ,tz, ,chaos, ,unordered, ,pair, ,travel or ,cold")
         fs.define("stress", :bool, true, "also run while every CPU is kept busy, to expose timing bugs")
         fs.define("chaos", :bool, true, "also run with threads switched and delayed at random and sleeps stretched, to expose races and fixed waits")
         fs.define("unordered", :bool, true, "also run with unordered results shuffled (SQL with no ORDER BY, Dir.children), " \
@@ -52,6 +54,8 @@ module Flakegate
                                             "and keys: true, false, or auto (when the project uses parallel_tests, flatware, turbo_tests or parallelize)")
         fs.define("network", :bool, true, "report hosts beyond this machine and its private network that a test connects to")
         fs.define("travel", :bool, true, "also run with the clock moved to the end of a day, a month and a year, to expose date bugs")
+        fs.define("cold", :bool, true, "also run each test as the first and only test in a new process, with nothing preloaded, " \
+                                       "to expose tests that fail when nothing ran before them (#{Runner::COLD_RUNS} runs, each loading the app)")
         fs.define("seed", :int, 0, "with -count: run every time with this seed, to replay a run that failed")
         fs.define("tz", :bool, true, "also run in a time zone whose date differs from UTC's, to expose date and time zone bugs")
         fs.define("leaks", :bool, true, "report threads a test leaves running after it ends")
@@ -101,6 +105,7 @@ module Flakegate
         markdown = fs.string("markdown")
 
         targets = T.let([], T::Array[Runner::Target])
+        spent = T.let({}, T::Hash[String, Float]) # where the time went, for when it runs over
         if names.empty?
           begin
             found = Changes.find(".", base, cancel: cancel)
@@ -108,6 +113,7 @@ module Flakegate
             stderr.puts "flakegate: #{e.message}"
             return 2
           end
+          spent["finding affected tests"] = Runner.now - start
           if found.empty?
             stdout.puts "no affected tests since #{base}"
             return write_markdown(markdown, md, stderr) ? 0 : 2
@@ -142,28 +148,46 @@ module Flakegate
         end
 
         workers = Runner::Workers.new(preload: fs.bool("preload"))
-        start = Runner.now
+        # A test flakegate picked but cannot find (defined conditionally, left
+        # out by a filter) is skipped with a warning, not allowed to stop the
+        # others; a name given with -test is checked strictly, so a typo fails fast.
+        not_found = T.let([], T::Array[String])
+        on_missing = if names.empty?
+                       lambda do |location, why|
+                         not_found << location
+                         stderr.puts "flakegate: skipping #{location}: #{why}"
+                       end
+                     end
         stopped = T.let(nil, T.nilable(String))
         begin
           if count.positive?
             results, stopped = run_count(targets, count, condition, ruby, cancel, fs.bool("leaks"), fs.bool("state"), fs.int("seed"))
           else
-            rerun_budget = fs.bool("order") ? budget * 3 / 4 : budget
+            # What finding the tests left of the budget, but at least a quarter of it, so some reruns happen.
+            left = [budget - (Runner.now - start), budget / 4].max
+            rerun_budget = fs.bool("order") ? left * 3 / 4 : left
+            reruns_start = Runner.now
             results, stopped = Runner.run_budget(targets, Runner::Budget.new(
-              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair, fs.bool("travel")), ruby: ruby,
+              total: rerun_budget, max_runs: max_runs, conditions: conditions(fs.bool("stress"), fs.bool("tz"), fs.bool("chaos"), fs.bool("unordered"), pair, fs.bool("travel"), fs.bool("cold")), ruby: ruby,
               workers: workers, leaks: fs.bool("leaks"), state: fs.bool("state"), trace: fs.bool("trace"), network: fs.bool("network"),
-              parallel: [fs.int("parallel"), 1].max
+              parallel: [fs.int("parallel"), 1].max, on_missing: on_missing
             ), cancel: cancel)
-            if fs.bool("order") && stopped.nil?
+            spent["rerunning tests"] = Runner.now - reruns_start
+            order_left = budget - (Runner.now - start)
+            if fs.bool("order") && stopped.nil? && order_left.positive?
+              order_start = Runner.now
               begin
-                md.order = find_order_deps(targets, results, budget - rerun_budget, workers, ruby, cancel)
+                md.order = find_order_deps(targets, results, order_left, workers, ruby, cancel)
               rescue Cancelled => e
                 stopped = e.message
               end
+              spent["looking for test order dependencies"] = Runner.now - order_start
             end
           end
           if fs.bool("base-check") && !md.base.empty? && stopped.nil?
+            base_start = Runner.now
             stopped = check_base(stdout, base, results, budget, workers, ruby, cancel, md.on_base)
+            spent["checking failing tests on base"] = Runner.now - base_start if md.on_base.any?
           end
         rescue Runner::Error, Cancelled => e
           stderr.puts "flakegate: #{e.message}"
@@ -198,6 +222,14 @@ module Flakegate
         md.results = results
         md.elapsed = Runner.now - start
         stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
+        unrun = results.count { |r| r.status == "not run" }
+        stdout.puts "#{Format.plural(unrun, "test")} not run: the budget ran out first; a larger -budget would check them" if unrun.positive?
+        # The base check is documented to spend up to -budget more, so it does not count as running over.
+        if count.zero? && md.elapsed - spent.fetch("checking failing tests on base", 0.0) > (budget * 1.2) + 5
+          spent["loading the app (once)"] = workers.boot_seconds if workers.boot_seconds >= 1
+          stdout.puts over_budget(budget, md.elapsed, spent, results)
+        end
+        stdout.puts "#{Format.plural(not_found.size, "affected test")} skipped: not found in #{not_found.size == 1 ? "its file" : "their files"}" if not_found.any?
         if stopped # stopped early, e.g. interrupted: the results above are partial
           md.stopped = "stopped early after #{results.size} of #{Format.plural(targets.size, "test")}: #{stopped}"
           stderr.puts "flakegate: #{md.stopped}"
@@ -246,14 +278,16 @@ module Flakegate
       # conditions are the settings budget runs rotate through: the test alone,
       # the test with the rest of its file in a random order, and optionally
       # the test alone while every CPU is kept busy, and alone in a time zone
-      # whose date differs from UTC's, alone under chaos, and alone with
-      # unordered results shuffled.
+      # whose date differs from UTC's, alone under chaos, alone with
+      # unordered results shuffled, and cold: first and alone in a new process.
       sig do
-        params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean, pair: T::Boolean, travel: T::Boolean)
-          .returns(T::Array[Runner::Condition])
+        params(stress: T::Boolean, tz: T::Boolean, chaos: T::Boolean, unordered: T::Boolean, pair: T::Boolean, travel: T::Boolean,
+               cold: T::Boolean).returns(T::Array[Runner::Condition])
       end
-      def conditions(stress, tz = true, chaos = true, unordered = true, pair = false, travel = true)
+      def conditions(stress, tz = true, chaos = true, unordered = true, pair = false, travel = true, cold = true)
         cs = [Runner::Condition.new(scope: Runner::Scope::Alone), Runner::Condition.new(scope: Runner::Scope::WithFile)]
+        # Early in the rotation: three runs settle it, and its first one says what loading the app costs.
+        cs << Runner::Condition.new(scope: Runner::Scope::Alone, cold: true) if cold
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, stress: true) if stress
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, tz: true) if tz
         cs << Runner::Condition.new(scope: Runner::Scope::Alone, chaos: true) if chaos
@@ -271,6 +305,19 @@ module Flakegate
       # budget too small for all of them is spent on the likeliest.
       sig { params(found: T::Array[Changes::Test]).returns(T::Array[Changes::Test]) }
       def prioritize(found) = found.sort_by { |t| [t.depth, -t.weight, t.file, t.line] }
+
+      # over_budget explains a run that took well over its budget: what took
+      # the time, and the test that took the most.
+      sig { params(budget: Float, elapsed: Float, spent: T::Hash[String, Float], results: T::Array[Runner::Result]).returns(String) }
+      def over_budget(budget, elapsed, spent, results)
+        parts = spent.select { |_, s| s >= 1 }.sort_by { |_, s| -s }.map { |what, s| "#{what} #{Format.duration(s.round)}" }
+        slowest = results.max_by(&:wall)
+        if slowest && slowest.wall >= 1
+          per = slowest.runs.positive? ? ", #{Format.duration((slowest.wall / slowest.runs).round(1))} a run with starting and checks" : ""
+          parts << "the slowest test, #{slowest.location}, took #{Format.duration(slowest.wall.round)} for #{Format.plural(slowest.runs, "run")}#{per}"
+        end
+        "took #{Format.duration(elapsed.round)} for a #{Format.duration(budget)} budget: #{parts.join("; ")}"
+      end
 
       # write_markdown writes the Markdown report to path, if one was given.
       sig { params(path: String, md: MdReport, stderr: T.any(IO, StringIO)).returns(T::Boolean) }
@@ -366,7 +413,7 @@ module Flakegate
           r.state_left.each { |l| w.puts "    #{l}" }
           w.puts "  to fix it: #{Format::STATE_ADVICE}"
         end
-        w.puts "  reproduce: #{r.repro}" unless r.repro.empty?
+        w.puts "  reproduce: #{Format.repro(r)}" unless Format.repro(r).empty?
       end
 
       # find_order_deps checks the directory of each target's file for
