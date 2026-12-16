@@ -99,7 +99,9 @@ CartTest#test_add_item flaky
 
 It exits with 0 if every test is stable, 1 if any test failed at least once
 and didn't fail as often before your change, and 2 if it could not run. Test names are checked before any run, so a typo
-fails in seconds. If one test cannot be run, or you stop flakegate early, it
+in `-test` fails in seconds. An affected test flakegate picked but cannot find
+(defined conditionally, or left out by a filter) is skipped with a warning, and
+the rest still run. If one test cannot be run, or you stop flakegate early, it
 still reports every result it has, and exits with 2.
 
 Common options:
@@ -107,7 +109,7 @@ Common options:
 | Option | What it does |
 | --- | --- |
 | `-base main` | Branch to compare against |
-| `-budget 2m` | How long to spend running tests |
+| `-budget 2m` | How long to spend, from start to report: finding tests and loading the app count too. Tests whose turn comes after it are reported as not run; if it still runs well over, it says what took the time |
 | `-leaks=false` | Don't report threads tests leave running |
 | `-state=false` | Don't report shared state tests leave changed |
 | `-trace=false` | Don't rerun flaky tests with line tracing |

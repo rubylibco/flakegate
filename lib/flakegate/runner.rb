@@ -148,6 +148,12 @@ module Flakegate
       prop :fail_seeds, T::Hash[String, Integer], default: {}
       # A failed run's seed replayed: [seed, failed runs, runs], or nil if not replayed.
       prop :seed_replay, T.nilable([Integer, Integer, Integer])
+      # Wall-clock seconds flakegate spent on the test: its runs, starting and
+      # loading its processes, and the checks around them.
+      prop :wall, Float, default: 0.0
+      # Conditions it was not run under, or stopped early under, and why,
+      # e.g. "file: one run took longer than its share of the budget (12.0s)".
+      prop :notes, T::Array[String], default: []
 
       # display_name is the test's name, or its location until the framework named it.
       sig { returns(String) }
@@ -163,11 +169,13 @@ module Flakegate
 
       # status is "stable" (never failed), "flaky" (failed sometimes), "failing"
       # (failed every run), "skipped" (skipped itself every run, so it was not
-      # checked) or "error" (flakegate could not finish running it; see err).
+      # checked), "not run" (the budget ran out before its turn) or "error"
+      # (flakegate could not finish running it; see err).
       sig { returns(String) }
       def status
         if !err.empty? then "error"
         elsif runs.zero? && skips.positive? then "skipped"
+        elsif runs.zero? then "not run"
         elsif fails.zero? then "stable"
         elsif passes.zero? then "failing"
         else "flaky"
@@ -215,6 +223,8 @@ module Flakegate
         self.network = (network + other.network).uniq
         self.fail_seeds = other.fail_seeds.merge(fail_seeds)
         self.seed_replay ||= other.seed_replay
+        self.wall += other.wall
+        self.notes = (notes + other.notes).uniq
         if first_failure.nil? && !other.first_failure.nil?
           self.first_failure = other.first_failure
           self.repro = other.repro
@@ -253,6 +263,8 @@ module Flakegate
 
     # Error is a failure to run tests, as opposed to tests that failed.
     class Error < StandardError; end
+    # TimedOut is a call that ran out of time before any test finished a run.
+    class TimedOut < Error; end
 
     # Target is one test in one file.
     class Target < T::Struct
@@ -278,6 +290,10 @@ module Flakegate
       # How many test files to run at once. Rounds under CPU stress run alone,
       # so stress means the same as with one.
       const :parallel, Integer, default: 1
+      # Called with each target whose test is not in its file, and why, which
+      # is then skipped while the others run. Without it, run_budget raises
+      # Error before any run, so a typo in a name given by hand fails in seconds.
+      const :on_missing, T.nilable(T.proc.params(location: String, why: String).void)
     end
 
     # Gate lets many holders in together, or one alone: run_budget's lanes
@@ -331,6 +347,11 @@ module Flakegate
         end
       end
     end
+
+    # ROUND_GRACE is how many seconds past its share a round may run before it
+    # is stopped, at least: enough to start the test process and load the
+    # test file the first time.
+    ROUND_GRACE = 30.0
 
     # STOP_AFTER_FAILS ends a test that has failed this many times and never
     # passed, twice under one condition: it is failing, not flaky. Failing
@@ -468,11 +489,15 @@ module Flakegate
         end
         missing = results.select { |r| r.runs.zero? && r.skips.zero? }
         if missing.size == results.size && !out.ok
+          raise TimedOut, "#{opts.file}: #{out.status} before a run finished" if out.status.start_with?("timed out")
+
           raise Error, "#{opts.file} failed before running any test: #{out.status}\n#{out.message}".strip
         end
-        unless missing.empty?
+        if missing.size == results.size
           raise Error, "tests not found in #{opts.file}: #{missing.map(&:test).join(", ")}#{why_missing(out.events, missing.map(&:test))}"
         end
+        # The others ran: keep their runs, and say on each missing one why it did not.
+        missing.each { |r| r.err = "not found in #{opts.file}#{why_missing(out.events, [r.test]).sub(/\A\n\s*[^:]+:/, ":")}" }
 
         results
       end
@@ -510,12 +535,13 @@ module Flakegate
 
       # missing returns which of tests are not in file, after loading it without
       # running any test, like `go test -list`. It raises Error if the file does not load.
-      # Found tests' names are stored in names, by test.
+      # Found tests' names are stored in names, and why the others were not
+      # found, when the driver says, in whys, both by test.
       sig do
-        params(dir: String, file: String, tests: T::Array[String], names: T::Hash[String, String], ruby: T.nilable(T::Array[String]),
-               cancel: T.nilable(Cancel), workers: T.nilable(Workers)).returns(T::Array[String])
+        params(dir: String, file: String, tests: T::Array[String], names: T::Hash[String, String], whys: T::Hash[String, String],
+               ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel), workers: T.nilable(Workers)).returns(T::Array[String])
       end
-      def missing(dir, file, tests, names: {}, ruby: nil, cancel: nil, workers: nil)
+      def missing(dir, file, tests, names: {}, whys: {}, ruby: nil, cancel: nil, workers: nil)
         # Listed by the worker that runs the whole file, which later rounds reuse.
         opts = Options.new(dir: dir, file: file, tests: tests, count: 1, ruby: ruby, cancel: cancel, workers: workers,
                            condition: Condition.new(scope: Scope::WithFile))
@@ -524,6 +550,7 @@ module Flakegate
         raise Error, "listing tests in #{file}: #{out.status}\n#{out.message}".strip if found.empty? && !out.ok
 
         found.each { |ev| names[ev["test"].to_s] = ev["name"].to_s }
+        out.events.each { |ev| whys[ev["test"].to_s] = ev["why"].to_s if ev["event"] == "missing" && ev["why"] }
         tests.reject { |t| names.key?(t) }
       end
 
@@ -604,8 +631,9 @@ module Flakegate
       # fast tests get many runs and slow ones few, up to budget.max_runs each.
       #
       # Tests are checked before any run, so a typo or a file that does not load
-      # fails in seconds, not after the budget. A test that errors later gets err
-      # set and the rest still run. If cancel fires, run_budget returns the
+      # fails in seconds, not after the budget; with budget.on_missing, a test
+      # not in its file is skipped instead, and a file that does not load gives
+      # its tests err. A test that errors later gets err set and the rest still run. If cancel fires, run_budget returns the
       # results so far along with the reason (a String); otherwise the reason is nil.
       sig { params(targets: T::Array[Target], budget: Budget, cancel: T.nilable(Cancel)).returns([T::Array[Result], T.nilable(String)]) }
       def run_budget(targets, budget, cancel: nil)
@@ -613,16 +641,18 @@ module Flakegate
         raise Error, "max runs must be at least 1, got #{budget.max_runs}" if budget.max_runs < 1
 
         conditions = budget.conditions.empty? ? [Condition.new] : budget.conditions
-        names = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers)
+        # Listing loads the app and the test files, which is part of the budget.
         deadline = now + budget.total
+        names, left_out = check_targets(targets, ruby: budget.ruby, cancel: cancel, workers: budget.workers, on_missing: budget.on_missing)
         lanes = [budget.parallel, 1].max
         gate = Gate.new
         lock = Mutex.new
         results = T.let(Array.new(targets.size), T::Array[T.nilable(Result)])
         # A file's targets run in one lane, in order: they share its worker.
-        queue = targets.each_with_index.group_by { |t, _| [t.dir, t.file] }.values
-        weight_left = targets.sum(&:weight)
-        targets_left = targets.size
+        left_out.each { |i, err| results[i] = Result.new(file: T.must(targets[i]).file, test: T.must(targets[i]).test, err: err) unless err.empty? }
+        queue = targets.each_with_index.reject { |_, i| left_out.key?(i) }.group_by { |t, _| [t.dir, t.file] }.values
+        weight_left = targets.each_with_index.sum { |t, i| left_out.key?(i) ? 0.0 : t.weight }
+        targets_left = targets.size - left_out.size
         stopped = T.let(nil, T.nilable(String))
         work = lambda do
           loop do
@@ -630,6 +660,12 @@ module Flakegate
             break unless group
 
             group.each do |t, i|
+              # Past the deadline, a test is not started: one round each of
+              # thousands would run for hours. It is reported as not run.
+              if now >= deadline
+                results[i] = Result.new(file: t.file, test: t.test, name: names.fetch([t.dir, t.file, t.test], ""))
+                next
+              end
               # Its weight's part of the time left, times the lanes that share it.
               share = lock.synchronize do
                 part = (deadline - now) * t.weight / weight_left * [lanes, targets_left].min
@@ -675,22 +711,45 @@ module Flakegate
 
       private
 
-      # check_targets raises Error if any target's test is not in its file, and
-      # returns the found tests' names by [dir, file, test].
+      # check_targets lists each file's targets in one call, and returns the
+      # found tests' names by [dir, file, test], and the targets not to run, by
+      # index, with the err to report for each ("" for none). Without
+      # on_missing it raises Error if any target's test is not in its file or
+      # a file does not load; with it, each missing test is passed to
+      # on_missing and skipped, and the targets in a file that does not load
+      # get its error, so one bad file does not stop the others.
       sig do
-        params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel),
-               workers: T.nilable(Workers)).returns(T::Hash[[String, String, String], String])
+        params(targets: T::Array[Target], ruby: T.nilable(T::Array[String]), cancel: T.nilable(Cancel), workers: T.nilable(Workers),
+               on_missing: T.nilable(T.proc.params(location: String, why: String).void))
+          .returns([T::Hash[[String, String, String], String], T::Hash[Integer, String]])
       end
-      def check_targets(targets, ruby:, cancel:, workers:)
+      def check_targets(targets, ruby:, cancel:, workers:, on_missing: nil)
         names = T.let({}, T::Hash[[String, String, String], String])
-        targets.group_by { |t| [t.dir, t.file] }.each do |(dir, file), ts|
+        left_out = T.let({}, T::Hash[Integer, String])
+        targets.each_with_index.group_by { |t, _| [t.dir, t.file] }.each do |(dir, file), ts|
           found = T.let({}, T::Hash[String, String])
-          missing = missing(dir, file, ts.map(&:test), names: found, ruby: ruby, cancel: cancel, workers: workers)
-          raise Error, "tests not found in #{file}: #{missing.join(", ")}" unless missing.empty?
+          whys = T.let({}, T::Hash[String, String])
+          begin
+            missing = missing(dir, file, ts.map { |t, _| t.test }.uniq, names: found, whys: whys, ruby: ruby, cancel: cancel, workers: workers)
+          rescue Error => e
+            raise unless on_missing
 
+            ts.each { |_, i| left_out[i] = e.message }
+            next
+          end
+          unless missing.empty?
+            raise Error, "tests not found in #{file}: #{missing.join(", ")}#{missing.map { |m| whys[m] && "\n  #{m}: #{whys[m]}" }.compact.join}" unless on_missing
+
+            ts.each do |t, i|
+              next unless missing.include?(t.test)
+
+              left_out[i] = ""
+              on_missing.call(location(file, t.test), whys[t.test] || "not found")
+            end
+          end
           found.each { |test, name| names[[dir, file, test]] = name }
         end
-        names
+        [names, left_out]
       end
 
       # run_for runs one target within share seconds, adding its runs to total.
@@ -720,7 +779,16 @@ module Flakegate
           end
           left = share - (now - start)
           one = T.must(per_run[ci]) + T.must(overhead[ci]) # time for a round of one run
-          break if round.positive? && (left <= 0 || (T.must(per_run[ci]).positive? && left < one))
+          break if round.positive? && left <= 0
+          if T.must(per_run[ci]).positive? && left < one && T.must(runs[ci]) < T.must(caps[ci])
+            # Too slow for what is left, but a cheaper condition may still fit:
+            # stop this one, not the test.
+            caps[ci] = T.must(runs[ci])
+            break if all_at(runs, caps, cap_per)
+
+            round += 1
+            next
+          end
 
           round += 1
           count = 1 # first run under a condition measures it, and how long loading takes
@@ -736,15 +804,31 @@ module Flakegate
           end
 
           cond = T.must(conditions[ci])
-          rs, took = through(gate, cond) do
-            round_start = now
-            [run(Options.new(
-              dir: t.dir, file: t.file, tests: [t.test], count: count,
-              condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
-              leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
-              state: b.state && total.state_left.empty?, network: b.network,
-              timeout: [2 * share, 60.0].max # a hung test should not run forever
-            )), now - round_start]
+          round_start = now
+          begin
+            rs, took = through(gate, cond) do
+              round_start = now # after any wait at the gate
+              [run(Options.new(
+                dir: t.dir, file: t.file, tests: [t.test], count: count,
+                condition: cond, ruby: b.ruby, cancel: cancel, workers: b.workers,
+                leaks: b.leaks && (total.leaked.zero? || total.files_left.zero?), # once both seen, checking every round only costs runs
+                state: b.state && total.state_left.empty?, network: b.network,
+                # What is left of the share, with time to load the test the
+                # first time: a slow or hung round must not run far past it.
+                timeout: [left, 0.0].max + [ROUND_GRACE, 2 * one].max
+              )), now - round_start]
+            end
+          rescue TimedOut => e
+            total.wall += now - round_start
+            # Its runs under other conditions still count; with none, it could not be checked.
+            raise Error, "#{e.message}: a single run takes longer than its #{Format.duration(share.round(1))} share of the budget; " \
+                         "give it a larger -budget, or run it with -count" if total.runs.zero? && total.skips.zero?
+
+            total.notes << "#{cond}: stopped, a round took longer than its share of the budget"
+            caps[ci] = T.must(runs[ci])
+            break if all_at(runs, caps, cap_per)
+
+            next
           end
           # On cancel run raises Cancelled, dropping this round: the test killed
           # mid-run may show as a failure it never had.
@@ -754,6 +838,7 @@ module Flakegate
           overhead[ci] = took - inside
           runs[ci] = T.must(runs[ci]) + count
           total.add(r)
+          total.wall += took
 
           if total.status == "skipped"
             break # it skips itself here, e.g. needs an env var; rerunning shows nothing

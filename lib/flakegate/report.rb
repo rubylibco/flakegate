@@ -33,10 +33,12 @@ module Flakegate
       bad = results.count { |r| r.fails.positive? } - already
       skipped = results.count { |r| r.status == "skipped" }
       errored = results.count { |r| r.status == "error" }
+      unrun = results.count { |r| r.status == "not run" }
       notes = []
       notes << "#{already} more failed as often before this change" if already.positive?
       notes << "#{errored} could not be run" if errored.positive?
       notes << "#{skipped} skipped" if skipped.positive?
+      notes << "#{unrun} not run before the budget ran out" if unrun.positive?
       leaking = results.count { |r| r.leaked.positive? }
       if leaking == 1
         notes << "1 leaves threads running"
@@ -315,6 +317,7 @@ module Flakegate
 
           "could not finish running it after #{r.runs} runs: #{msg}"
         when "skipped" then "skipped itself every run, so not checked"
+        when "not run" then "not run: the budget ran out before its turn"
         when "stable" then "fails <#{percent(r.max_fail_rate)} of runs (95% confidence)"
         when "flaky" then "fails about #{percent(r.fail_rate)} of runs"
         else "fails every run"

@@ -189,6 +189,15 @@ Names: `RunBudget` → `run_budget`, `runFor` → `run_for`, `Result.Runs()` →
 - **Budgeting.** Starting Ruby and loading the app costs far more than starting
   a cached Go test binary, so `run_for` measures that cost separately from the
   time per run (the drivers report their in-process time) and sizes rounds by both.
+  The budget counts from the command's start, as loading an app is part of
+  it; a round is stopped once it runs `ROUND_GRACE` past its share, a
+  condition too slow for what is left is dropped while the others go on, and
+  a target whose turn comes after the deadline is not started (status
+  "not run"). Go's cached binaries make none of this matter there.
+- **State left changed ignores framework warm-up.** A class-level instance
+  variable is reported only when its name appears in the source of its class
+  or of an app module the class includes or extends, so ActiveRecord's own
+  (`@schema_loaded`, `@primary_key`, ...) on each model are not.
 - **Weighted shares and diagnosing longer (not yet in Go).** `Changes.find`
   gives each test `risks` (`RISKS`, matched in its code and the hooks, lets
   and helpers it uses) and a `weight`, and `run_budget` splits the time left

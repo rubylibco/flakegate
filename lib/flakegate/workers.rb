@@ -339,6 +339,9 @@ module Flakegate
       sig { returns(T::Array[String]) }
       attr_reader :preload_failures # why preloading did not work, once per project and framework
 
+      sig { returns(Float) }
+      attr_reader :boot_seconds # time spent starting preloaders, which load the app
+
       sig { params(preload: T::Boolean).void }
       def initialize(preload: true)
         @preload = T.let(preload && Process.respond_to?(:fork), T::Boolean)
@@ -346,6 +349,7 @@ module Flakegate
         @preloaders = T.let({}, T::Hash[PreloadKey, Preloader])
         @started = T.let(0, Integer)
         @preload_failures = T.let([], T::Array[String])
+        @boot_seconds = T.let(0.0, Float)
         # run_budget's lanes share one Workers: get, fresh, release and close
         # hold this, and a preloader's socket is used by one fork at a time.
         @lock = T.let(Monitor.new, Monitor)
@@ -427,7 +431,12 @@ module Flakegate
         return nil unless @preload
 
         key = [dir, fw, ruby]
-        p = @preloaders[key] ||= Preloader.new([*cmd, PRELOAD_DRIVER, JSON.generate("framework" => fw.to_s)], dir, cancel)
+        p = @preloaders[key]
+        unless p
+          started = Runner.now
+          p = @preloaders[key] = Preloader.new([*cmd, PRELOAD_DRIVER, JSON.generate("framework" => fw.to_s)], dir, cancel)
+          @boot_seconds += Runner.now - started
+        end
         if (why = p.failed)
           @preload_failures << "#{fw} in #{dir}: #{why}" unless @preload_failures.any? { |f| f.start_with?("#{fw} in #{dir}:") }
           return nil
