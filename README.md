@@ -129,6 +129,7 @@ Common options:
 | `-cold=false` | Don't run tests first and alone in a new process (each of its 3 runs loads the app) |
 | `-count 3 -seed 4242` | Rerun a test with the seed of a run that failed |
 | `-tz=false` | Don't run tests in a time zone whose date differs from UTC's |
+| `-require-all` | Exit 2 if the budget runs out before every affected test has run (by default they are listed but don't change the exit code) |
 | `-base-check=false` | Don't rerun failing tests on the base branch; any failure fails the run |
 | `-test spec/orders_spec.rb:12,test/cart_test.rb:test_add_item` | Check these tests instead of finding them |
 | `-count 200 -condition file` | Run each test exactly 200 times, with the rest of its file |
@@ -282,6 +283,29 @@ The comment looks like this:
 > | `Orders checks out` | `spec/orders_spec.rb:12` | uses changed Worker.timeout | 0/1000 | stable: fails <0.30% of runs (95% confidence) |
 >
 > Each flaky test also gets its error message and a command to reproduce it.
+
+## What it can't catch
+
+flakegate runs each test on one machine, many times, under conditions that
+bring out common causes. Some flakes need more than that:
+
+- **Real services.** Tests that call a live API, a shared staging database
+  or a cloud queue fail when those do. flakegate reports tests that talk to
+  the network, but cannot make the service fail the way it does in CI.
+- **Your CI's load and hardware.** The stress condition keeps every CPU busy,
+  but slower disks, less memory or noisy neighbours on a CI runner can expose
+  timing bugs it doesn't.
+- **Rails' `parallelize`.** It names test databases by worker number, not
+  `TEST_ENV_NUMBER`, so the two copies in the pair condition share one
+  database, and a collision there may never happen in your CI.
+- **Rare flakes in a small budget.** A test that fails 1 run in 1,000 is
+  unlikely to fail in the few hundred runs a minute or two allows; a failure
+  too rare to tell from chance is reported but doesn't fail your branch.
+- **Order dependencies across directories.** The order check shuffles the
+  tests in each affected test's directory, so a polluter elsewhere is not
+  found.
+- **Code reached only by metaprogramming,** and changes to views and assets,
+  pick no tests (see below).
 
 ## How it finds affected tests
 

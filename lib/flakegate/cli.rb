@@ -29,7 +29,8 @@ module Flakegate
       end
 
       # run returns the exit code: 0 all stable, 1 a test failed at least once, 2
-      # usage or run error, including a test it could not finish running.
+      # usage or run error, including a test it could not finish running (and,
+      # with -require-all, a test the budget ran out before).
       sig { params(args: T::Array[String], stdout: T.any(IO, StringIO), stderr: T.any(IO, StringIO), cancel: Cancel).returns(Integer) }
       def run(args, stdout, stderr, cancel: Cancel.new)
         return run_stress(T.must(args[1..]), stdout, stderr) if args.first == "stress"
@@ -66,6 +67,8 @@ module Flakegate
                                         "to find tests that fail after another test (spends a quarter of -budget)")
         fs.define("base-check", :bool, true, "rerun tests that fail on the base commit too; a test that fails as often there " \
                                              "does not fail the run (spends up to -budget more, only when a test fails)")
+        fs.define("require-all", :bool, false, "exit 2 when the budget runs out before every affected test has run; " \
+                                               "by default those are listed and the exit code is the others'")
         fs.define("parallel", :int, default_parallel, "how many test files to run at once (rounds under CPU stress run alone)")
         fs.define("preload", :bool, true, "load the test helpers once and fork each test's process from that; turn off if the app breaks when forked")
         fs.define("markdown", :string, "", "also write the report as Markdown to this file, e.g. for a PR comment")
@@ -223,7 +226,10 @@ module Flakegate
         md.elapsed = Runner.now - start
         stdout.puts "\n#{Format.plural(results.size, "test")} in #{Format.duration(md.elapsed.round(1))}"
         unrun = results.count { |r| r.status == "not run" }
-        stdout.puts "#{Format.plural(unrun, "test")} not run: the budget ran out first; a larger -budget would check them" if unrun.positive?
+        if unrun.positive?
+          stdout.puts "#{Format.plural(unrun, "test")} not run: the budget ran out first; a larger -budget would check them"
+          code = 2 if fs.bool("require-all")
+        end
         # The base check is documented to spend up to -budget more, so it does not count as running over.
         if count.zero? && md.elapsed - spent.fetch("checking failing tests on base", 0.0) > (budget * 1.2) + 5
           spent["loading the app (once)"] = workers.boot_seconds if workers.boot_seconds >= 1

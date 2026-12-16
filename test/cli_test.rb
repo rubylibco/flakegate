@@ -53,6 +53,16 @@ class CLITest < Minitest::Test
                  "the slowest test, spec/a_spec.rb:12, took 15m0s for 35 runs, 25.7s a run with starting and checks", msg
   end
 
+  # Tests the budget never reached are listed; with -require-all they fail the run.
+  def test_require_all_fails_on_tests_not_run
+    args = ["-file", "#{FIXTURES}/slow/slow_file_test.rb", "-test", "test_slow,test_fast", "-budget", "1s", "-order=false", "-base-check=false", "-stress=false"]
+    code, out, = run_cli(*args)
+    assert_includes out, "not run: the budget ran out first"
+    assert_equal 0, code, out
+    code, out, = run_cli(*args, "-require-all")
+    assert_equal 2, code, out
+  end
+
   def test_run_count_flaky_exits_1
     code, out, = run_cli("-file", "#{FIXTURES}/flaky/flaky_test.rb", "-test", "test_foo,test_stable", "-count", "100")
     assert_equal 1, code, out

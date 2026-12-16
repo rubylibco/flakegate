@@ -3,7 +3,10 @@
 # Runs flakegate on each case of the corpus (bench/cases.rb) and reports
 # what it caught, as a Markdown table and a summary line:
 #
-#   bundle exec ruby bench/run.rb [-budget 10s] [-only REGEXP] [-json FILE] [-- flakegate flags]
+#   bundle exec ruby bench/run.rb [-budget 10s] [-only REGEXP] [-json FILE] [-strict] [-- flakegate flags]
+#
+# With -strict it exits 1 unless every flaky test and polluter is caught and
+# no stable test is reported: a regression in detection fails CI.
 #
 # Detection is end to end: the case's test is checked with `flakegate -test`,
 # as a user would, and judged by its exit code and report.
@@ -17,6 +20,7 @@ require_relative "cases"
 budget = "10s"
 only = nil
 json = nil
+strict = false
 extra = []
 args = ARGV.dup
 until args.empty?
@@ -24,12 +28,17 @@ until args.empty?
   when "-budget" then budget = args.shift
   when "-only" then only = Regexp.new(args.shift)
   when "-json" then json = args.shift
+  when "-strict" then strict = true
   when "--" then extra = args.slice!(0..)
   else abort "unknown argument #{a}"
   end
 end
 
 Dir.chdir(File.expand_path("..", __dir__))
+# The cases run in UTC, as CI does: in a zone whose date differs from UTC's
+# (California after 4pm), test_today_is_utc fails on every run, and its
+# cause, the time zone, cannot be told from the others.
+ENV["TZ"] = "UTC"
 cases = Flakegate::Bench::CASES.select { |c| only.nil? || only.match?(c.location) || only.match?(c.category) }
 rows = cases.map do |c|
   out = StringIO.new
@@ -81,3 +90,6 @@ md << "\nFlaky tests caught: #{caught}/#{flaky.size} (#{pct.call(caught, flaky.s
 puts md
 File.write(json, JSON.pretty_generate("summary" => summary, "cases" => rows)) if json
 File.write(ENV["GITHUB_STEP_SUMMARY"], md, mode: "a") if ENV["GITHUB_STEP_SUMMARY"]
+if strict && (caught < flaky.size || summary["polluters_reported"] < polluters.size || summary["false_positives"].positive?)
+  abort "bench: detection regressed (-strict): every flaky test and polluter must be caught, and no stable test reported"
+end

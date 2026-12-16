@@ -142,7 +142,8 @@ jobs:
           fail-on-flaky: "false" # report only, until its own timing-based tests are proven on CI runners
 
   # Measure how many of the benchmark's flaky tests flakegate catches, into
-  # the job summary. Report only: the numbers move with the runner's speed.
+  # the job summary. It fails if a flaky test or polluter is missed or a
+  # stable test reported (-strict); the right-cause count is reported only.
   bench:
     name: benchmark
     runs-on: ubuntu-latest
@@ -152,8 +153,9 @@ jobs:
         with:
           ruby-version: .ruby-version
           bundler-cache: true
-      - run: bundle exec ruby bench/run.rb -budget 5s -json bench-results.json
+      - run: bundle exec ruby bench/run.rb -budget 5s -json bench-results.json -strict
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: bench-results
           path: bench-results.json
