@@ -9,7 +9,8 @@ A flaky test passes sometimes and fails sometimes on the same code. flakegate
 finds the RSpec and Minitest tests your change affects, runs them many times,
 and tells you which ones are flaky.
 
-It is the Ruby version of [flakegate for Go](https://github.com/golibco/flakegate).
+It started as a port of [flakegate for Go](https://github.com/golibco/flakegate)
+and has since grown into its own tool.
 
 ## How it works
 
@@ -379,8 +380,8 @@ bundle exec rake    # Sorbet type check, then the tests
 ```
 
 The code is typed with [Sorbet](https://sorbet.org): `lib/` is
-`# typed: strict`. See [PORTING.md](PORTING.md) for how this port follows the
-Go version.
+`# typed: strict`. See [PORTING.md](PORTING.md) for where the code came from,
+where each part lives and the design decisions behind it.
 
 ## License
 
