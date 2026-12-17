@@ -380,7 +380,7 @@ bundle exec rake    # Sorbet type check, then the tests
 ```
 
 The code is typed with [Sorbet](https://sorbet.org): `lib/` is
-`# typed: strict`. See [PORTING.md](PORTING.md) for where the code came from,
+`# typed: strict`. See [DESIGN.md](DESIGN.md) for where the code came from,
 where each part lives and the design decisions behind it.
 
 ## License
