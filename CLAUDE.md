@@ -1,7 +1,7 @@
 # flakegate (Ruby)
 
 Started as a port of Go's flakegate (github.com/golibco/flakegate) and now evolves on its own;
-it is not kept in step with Go. Read PORTING.md (origins, file map, design decisions) before
+it is not kept in step with Go. Read DESIGN.md (origins, file map, design decisions) before
 changing behavior, and update it when a decision there changes.
 
 - Check: `bundle exec rake` runs `srb tc` then the tests. Both must pass.
